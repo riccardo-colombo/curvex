@@ -6,7 +6,7 @@
 
 ---
 
-Curvex is a small standalone tool that turns a displacement / height map into **cavity**, **convexity** and **curvature** masks, with a real-time preview and batch export of whole UDIM sets.
+Curvex is a small standalone tool that turns a displacement / height map into **cavity**, **convexity** and **curvature** masks, with a real-time preview and batch export of whole UDIM sets. The maps are meant to be used as **masks in texturing and lookdev**: to drive colour, roughness and breakup in Mari, Substance Painter, Houdini or your shader.
 
 I built it because the only thing I was opening Substance Designer for was extracting cavity maps from my creature displacements. Curvex does just that, quickly.
 
@@ -16,6 +16,16 @@ I built it because the only thing I was opening Substance Designer for was extra
 
 ![Displacement, cavity, convexity and curvature](assets/comparison.jpg)
 <sub>Dragon skin displacement (4K UDIM) and the three maps Curvex extracts from it, default settings + Auto intensity.</sub>
+
+## What the maps are for
+
+| Map | White where… | Typical uses |
+|---|---|---|
+| **Cavity** | the surface goes in: pores, wrinkles, cracks, gaps between scales | darker or more saturated colour in the crevices, dirt and grime, ambient-occlusion-like darkening, rougher or wetter recesses |
+| **Convexity** | the surface comes out: ridges, scale tips, raised edges | lighter or faded colour on the tips, edge wear and dry skin, sun bleaching, sheen and specular breakup |
+| **Curvature** | both in one map, around mid-grey | a single mask to split with levels in Mari / Painter, or to drive a ramp in the shader |
+
+For creatures in particular, the masks follow the sculpted detail exactly, so colour variation lands where the displacement actually is: between the scales, along the wrinkles, on the ridges.
 
 ## Features
 
