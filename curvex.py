@@ -1,0 +1,1275 @@
+#!/usr/bin/env python3
+"""
+Curvex - cavity / convexity / curvature maps from displacement maps.
+
+- Reads EXR (16/32-bit float), TIFF / PNG (8/16-bit)
+- UDIM aware: load one tile or a whole folder, preview as a UV grid or single tile
+- Live preview while dragging the sliders
+- Batch export of all tiles
+
+Curvature is computed as a multi-scale difference of Gaussians on the height:
+    detail = sum_i  weight_i * (height - gaussian(height, radius_i))
+Negative detail = cavity, positive detail = convexity.
+Each UDIM tile is processed on its own (neighbouring UDIMs are not contiguous
+on the mesh), image borders use reflect padding.
+"""
+import os
+import re
+import sys
+import math
+import time
+import threading
+import traceback
+from dataclasses import dataclass, replace
+
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+
+import numpy as np
+import cv2
+
+try:  # optional, more robust EXR/TIFF reader if installed
+    import OpenImageIO as oiio  # type: ignore
+except Exception:  # pragma: no cover
+    oiio = None
+
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import Qt
+
+APP_NAME = "Curvex"
+IMAGE_EXTS = {".exr", ".tif", ".tiff", ".png"}
+UDIM_RE = re.compile(r"(?<!\d)(1\d{3})(?!\d)")
+GRID_SIZE = 512     # tile size in the grid preview
+MID_SIZE = 2048     # cached single-tile preview size
+MAP_NAMES = ("cavity", "convexity", "curvature")
+
+EXPORT_FORMATS = {
+    "EXR 32-bit float": ("exr", "f32"),
+    "EXR 16-bit half": ("exr", "f16"),
+    "TIFF 16-bit": ("tif", "u16"),
+    "PNG 16-bit": ("png", "u16"),
+    "PNG 8-bit": ("png", "u8"),
+}
+
+
+# --------------------------------------------------------------------------- IO
+def read_height(path):
+    """Read an image as a single-channel float32 array (first/red channel)."""
+    out = None
+    if oiio is not None:
+        try:
+            buf = oiio.ImageBuf(path)
+            if not buf.has_error:
+                px = buf.get_pixels(oiio.FLOAT)
+                if px is not None and np.size(px):
+                    px = np.asarray(px, dtype=np.float32)
+                    out = px[..., 0] if px.ndim == 3 else px
+        except Exception:
+            out = None
+    if out is None:
+        data = np.fromfile(path, dtype=np.uint8)  # unicode-safe on Windows
+        img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            raise IOError(f"Cannot read {os.path.basename(path)}")
+        if img.ndim == 3:
+            img = img[..., 2] if img.shape[2] >= 3 else img[..., 0]  # BGR -> R
+        if img.dtype == np.uint8:
+            out = img.astype(np.float32) / 255.0
+        elif img.dtype == np.uint16:
+            out = img.astype(np.float32) / 65535.0
+        else:
+            out = img.astype(np.float32)
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def write_map(path, arr, kind):
+    if oiio is not None:
+        ext = os.path.splitext(path)[1].lower()
+        if kind == "u16":
+            data, fmt = (np.clip(arr, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16), oiio.UINT16
+        elif kind == "u8":
+            data, fmt = (np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), oiio.UINT8
+        elif kind == "f16":
+            data, fmt = np.ascontiguousarray(arr, dtype=np.float32), oiio.HALF
+        else:
+            data, fmt = np.ascontiguousarray(arr, dtype=np.float32), oiio.FLOAT
+        h, w = data.shape
+        spec = oiio.ImageSpec(w, h, 1, fmt)
+        spec.channelnames = ("Y",)
+        if ext == ".exr":
+            spec.attribute("compression", "zip")
+        elif ext in (".tif", ".tiff"):
+            spec.attribute("compression", "lzw")
+        out = oiio.ImageOutput.create(path)
+        if out is None or not out.open(path, spec):
+            raise IOError(f"Cannot write {os.path.basename(path)}: {oiio.geterror()}")
+        ok = out.write_image(np.ascontiguousarray(data[..., None]))  # OIIO wants (h, w, c)
+        out.close()
+        if not ok:
+            raise IOError(f"Cannot write {os.path.basename(path)}: {oiio.geterror()}")
+        return
+    ext = os.path.splitext(path)[1].lower()
+    params = []
+    if ext == ".exr":
+        img = np.ascontiguousarray(arr, dtype=np.float32)
+        params = [cv2.IMWRITE_EXR_TYPE,
+                  cv2.IMWRITE_EXR_TYPE_HALF if kind == "f16" else cv2.IMWRITE_EXR_TYPE_FLOAT]
+        comp = getattr(cv2, "IMWRITE_EXR_COMPRESSION", None)
+        zipc = getattr(cv2, "IMWRITE_EXR_COMPRESSION_ZIP", None)
+        if comp is not None and zipc is not None:
+            params += [comp, zipc]
+    elif kind == "u16":
+        img = (np.clip(arr, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
+    else:
+        img = (np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        raise IOError(f"Cannot encode {os.path.basename(path)}")
+    buf.tofile(path)
+
+
+def downsize(a, size):
+    h, w = a.shape[:2]
+    m = max(h, w)
+    if m <= size:
+        return a
+    f = size / m
+    return cv2.resize(a, (max(1, round(w * f)), max(1, round(h * f))), interpolation=cv2.INTER_AREA)
+
+
+# ------------------------------------------------------------------ UDIM sets
+def split_udim(path):
+    stem, ext = os.path.splitext(os.path.basename(path))
+    ms = list(UDIM_RE.finditer(stem))
+    if not ms:
+        return None, stem, ext.lower()
+    m = ms[-1]
+    return int(m.group(1)), stem[:m.start()] + "<UDIM>" + stem[m.end():], ext.lower()
+
+
+def clean_name(s):
+    s = re.sub(r"([._\- ])[._\- ]+", r"\1", s)
+    return s.strip("._- ")
+
+
+def gather_set(paths):
+    """Return (set_name, [(udim|None, name, path)]) from dropped/selected files or folders."""
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            for f in sorted(os.listdir(p)):
+                if os.path.splitext(f)[1].lower() in IMAGE_EXTS:
+                    files.append(os.path.join(p, f))
+        elif os.path.splitext(p)[1].lower() in IMAGE_EXTS:
+            files.append(p)
+    if not files:
+        return None, []
+
+    # a single UDIM file -> pick up its siblings
+    if len(files) == 1:
+        udim, key, ext = split_udim(files[0])
+        if udim is not None:
+            d = os.path.dirname(files[0])
+            files = [os.path.join(d, f) for f in sorted(os.listdir(d))
+                     if split_udim(f)[1:] == (key, ext) and split_udim(f)[0] is not None]
+
+    groups = {}
+    singles = []
+    for f in files:
+        udim, key, ext = split_udim(f)
+        if udim is None:
+            singles.append(f)
+        else:
+            groups.setdefault((os.path.dirname(f), key, ext), {})[udim] = f
+
+    if groups:
+        def score(k):
+            name = k[1].lower()
+            pref = any(w in name for w in ("disp", "height", "bump"))
+            return (len(groups[k]), pref)
+        best = max(groups, key=score)
+        name = clean_name(best[1].replace("<UDIM>", ""))
+        entries = [(u, name, groups[best][u]) for u in sorted(groups[best])]
+        return name, entries
+
+    entries = [(None, os.path.splitext(os.path.basename(f))[0], f) for f in singles]
+    return entries[0][1] if len(entries) == 1 else os.path.basename(os.path.dirname(singles[0])), entries
+
+
+@dataclass
+class Tile:
+    udim: object
+    name: str
+    path: str
+    pos: tuple
+    w: int
+    h: int
+    grid: np.ndarray
+    mid: np.ndarray
+
+    @property
+    def label(self):
+        return str(self.udim) if self.udim is not None else self.name
+
+
+# ---------------------------------------------------------------- processing
+@dataclass
+class Settings:
+    fine_radius: float = 2.0
+    fine_weight: float = 1.0
+    broad_radius: float = 16.0
+    broad_weight: float = 0.5
+    invert_height: bool = False
+    intensity: float = 1.0
+    threshold: float = 0.0
+    gamma: float = 1.0
+    invert_cavity: bool = False
+    invert_convexity: bool = False
+
+
+def gaussian(h, sigma):
+    if sigma < 0.3:
+        return h
+    if sigma > 12.0:  # wide blur: do it on a smaller image (much faster, same look)
+        f = int(sigma / 4.0)
+        H, W = h.shape
+        sw, sh = max(2, W // f), max(2, H // f)
+        small = cv2.resize(h, (sw, sh), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), sigma * sw / W, borderType=cv2.BORDER_REFLECT)
+        return cv2.resize(small, (W, H), interpolation=cv2.INTER_LINEAR)
+    return cv2.GaussianBlur(h, (0, 0), sigma, borderType=cv2.BORDER_REFLECT)
+
+
+def raw_detail(h, s, scale):
+    """Height minus its blurred versions. Radii are in full-resolution pixels."""
+    d = np.zeros_like(h)
+    for r, w in ((s.fine_radius, s.fine_weight), (s.broad_radius, s.broad_weight)):
+        if w > 0:
+            d += w * (h - gaussian(h, r * scale))
+    return -d if s.invert_height else d
+
+
+def _shape(v, s):
+    if s.threshold > 0:
+        v = (v - s.threshold) / (1.0 - s.threshold)
+    v = np.clip(v, 0.0, 1.0)
+    if abs(s.gamma - 1.0) > 1e-6:
+        v = np.power(v, s.gamma)
+    return v
+
+
+def maps_from_detail(d, s, which):
+    out = {}
+    cav = conv = None
+    if "cavity" in which or "curvature" in which:
+        cav = _shape(-d, s)
+    if "convexity" in which or "curvature" in which:
+        conv = _shape(d, s)
+    if "cavity" in which:
+        out["cavity"] = 1.0 - cav if s.invert_cavity else cav
+    if "convexity" in which:
+        out["convexity"] = 1.0 - conv if s.invert_convexity else conv
+    if "curvature" in which:
+        out["curvature"] = 0.5 + 0.5 * (conv - cav)
+    return out
+
+
+def compute_channel(h, s, scale, lo, hi, channel):
+    R = max(hi - lo, 1e-8)
+    if channel == "source":
+        return (h - lo) / R
+    d = raw_detail(h, s, scale) * (s.intensity / R)
+    return maps_from_detail(d, s, (channel,))[channel]
+
+
+def auto_intensity(h, s, lo, hi):
+    """Intensity so that the strongest 1% of the *detailed* pixels reaches 1.0.
+
+    Flat areas (empty space outside the UV islands, constant padding) are ignored,
+    otherwise a mostly empty tile would push the intensity to the maximum.
+    Returns (intensity, fraction_of_pixels_used)."""
+    R = max(hi - lo, 1e-8)
+    step = 4 if max(h.shape) > 4096 else 2
+    d = np.abs(raw_detail(h, s, 1.0)[::step, ::step])
+    peak = float(d.max())
+    if peak <= 1e-12:
+        return s.intensity, 0.0
+    active = d[d > peak * 1e-3]
+    frac = active.size / d.size
+    if active.size < 100:
+        return s.intensity, frac
+    p = float(np.percentile(active, 99.0))
+    if p <= 1e-12:
+        return s.intensity, frac
+    return float(min(max(R / p, 0.01), 1e6)), frac
+
+
+def to_u8(a):
+    return np.ascontiguousarray((np.clip(a, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+
+
+def build_output_name(template, name, map_name, udim, ext):
+    s = template.replace("{name}", name).replace("{map}", map_name)
+    s = s.replace("{udim}", str(udim) if udim is not None else "")
+    return clean_name(s) + "." + ext
+
+
+# ------------------------------------------------------------------- workers
+class WorkerSignals(QtCore.QObject):
+    done = QtCore.Signal(object)
+    error = QtCore.Signal(str)
+    progress = QtCore.Signal(int, int, str)
+
+
+class Worker(QtCore.QRunnable):
+    def __init__(self, fn, *args, **kwargs):
+        super().__init__()
+        self.fn, self.args, self.kwargs = fn, args, kwargs
+        self.signals = WorkerSignals()
+        self.setAutoDelete(False)
+
+    def run(self):
+        try:
+            res = self.fn(*self.args, progress=self.signals.progress.emit, **self.kwargs)
+        except Exception as e:
+            self.signals.error.emit(f"{e}\n\n{traceback.format_exc()}")
+        else:
+            self.signals.done.emit(res)
+
+
+def load_tiles(entries, progress):
+    tiles, los, his = [], [], []
+    first_full = None
+    n = len(entries)
+    for i, (udim, name, path) in enumerate(entries):
+        progress(i, n, f"Loading {os.path.basename(path)}")
+        full = read_height(path)
+        h, w = full.shape
+        sub = full[::4, ::4] if max(h, w) >= 2048 else full
+        lo, hi = np.percentile(sub, [0.5, 99.5])
+        los.append(float(lo))
+        his.append(float(hi))
+        if udim is not None:
+            pos = ((udim - 1001) % 10, (udim - 1001) // 10)
+        else:
+            pos = (i % 10, i // 10)
+        tiles.append(Tile(udim, name, path, pos, w, h, downsize(full, GRID_SIZE), downsize(full, MID_SIZE)))
+        if i == 0:
+            first_full = full
+    progress(n, n, "")
+    return tiles, min(los), max(his), first_full
+
+
+# ---------------------------------------------------------------- widgets
+class ParamSlider(QtWidgets.QWidget):
+    valueChanged = QtCore.Signal(float)
+    STEPS = 1000
+
+    def __init__(self, label, lo, hi, value, decimals=2, log=False, tooltip=""):
+        super().__init__()
+        self.lo, self.hi, self.log = lo, hi, log
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.label = QtWidgets.QLabel(label)
+        self.label.setMinimumWidth(96)
+        self.label.setObjectName("ParamLabel")
+        self.slider = QtWidgets.QSlider(Qt.Horizontal)
+        self.slider.setRange(0, self.STEPS)
+        self.spin = QtWidgets.QDoubleSpinBox()
+        self.spin.setDecimals(decimals)
+        self.spin.setRange(lo, hi)
+        self.spin.setSingleStep(10 ** -decimals * 10 if decimals else 1)
+        self.spin.setKeyboardTracking(False)
+        self.spin.setMinimumWidth(78)
+        self.spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        self.spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        for wdg in (self.label, self.slider, self.spin):
+            wdg.setToolTip(tooltip)
+        lay.addWidget(self.label)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.spin)
+        self.slider.valueChanged.connect(self._from_slider)
+        self.spin.valueChanged.connect(self._from_spin)
+        self.setValue(value, emit=False)
+
+    def _t(self, v):
+        v = min(max(v, self.lo), self.hi)
+        if self.log:
+            return (math.log(v) - math.log(self.lo)) / (math.log(self.hi) - math.log(self.lo))
+        return (v - self.lo) / (self.hi - self.lo)
+
+    def _v(self, t):
+        if self.log:
+            return math.exp(math.log(self.lo) + t * (math.log(self.hi) - math.log(self.lo)))
+        return self.lo + t * (self.hi - self.lo)
+
+    def _from_slider(self, i):
+        v = self._v(i / self.STEPS)
+        self.spin.blockSignals(True)
+        self.spin.setValue(v)
+        self.spin.blockSignals(False)
+        self.valueChanged.emit(self.spin.value())
+
+    def _from_spin(self, v):
+        self.slider.blockSignals(True)
+        self.slider.setValue(round(self._t(v) * self.STEPS))
+        self.slider.blockSignals(False)
+        self.valueChanged.emit(v)
+
+    def value(self):
+        return self.spin.value()
+
+    def setValue(self, v, emit=True):
+        self.spin.blockSignals(True)
+        self.slider.blockSignals(True)
+        self.spin.setValue(v)
+        self.slider.setValue(round(self._t(self.spin.value()) * self.STEPS))
+        self.spin.blockSignals(False)
+        self.slider.blockSignals(False)
+        if emit:
+            self.valueChanged.emit(self.spin.value())
+
+
+class ImageView(QtWidgets.QWidget):
+    tileActivated = QtCore.Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.img = None
+        self.zoom = 1.0
+        self.off = QtCore.QPointF(0, 0)
+        self.rects = []
+        self.labels = []
+        self._drag = None
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMinimumSize(400, 300)
+        self.hint = "Drop a displacement map (or a folder of UDIMs) here, or use Open…"
+
+    def set_image(self, qimg, rects=None, labels=None, refit=False):
+        old = self.img
+        self.img = qimg
+        self.rects = rects or []
+        self.labels = labels or []
+        if refit or old is None:
+            self.fit()
+        elif old.width() != qimg.width():
+            self.zoom *= old.width() / qimg.width()
+        self.update()
+
+    def fit(self):
+        if self.img is None:
+            return
+        m = 16
+        z = min((self.width() - 2 * m) / self.img.width(), (self.height() - 2 * m) / self.img.height())
+        self.zoom = max(z, 1e-3)
+        self.off = QtCore.QPointF((self.width() - self.img.width() * self.zoom) / 2,
+                                  (self.height() - self.img.height() * self.zoom) / 2)
+        self.update()
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), QtGui.QColor(THEME['view']))
+        if self.img is None:
+            f = QtGui.QFont(FONTS["title"], 34)
+            p.setFont(f)
+            p.setPen(QtGui.QColor(THEME["border_hi"]))
+            r = self.rect().adjusted(0, -40, 0, -40)
+            p.drawText(r, Qt.AlignCenter, "DROP A DISPLACEMENT")
+            f = QtGui.QFont(FONTS["body"], 10)
+            f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 2.0)
+            p.setFont(f)
+            p.setPen(QtGui.QColor(THEME["muted"]))
+            p.drawText(self.rect().adjusted(0, 30, 0, 30), Qt.AlignCenter,
+                       "FILE · UDIM SEQUENCE · FOLDER")
+            return
+        target = QtCore.QRectF(self.off.x(), self.off.y(),
+                               self.img.width() * self.zoom, self.img.height() * self.zoom)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, self.zoom < 1.0)
+        p.drawImage(target, self.img)
+        if self.labels:
+            f = QtGui.QFont(FONTS["body"], 10)
+            f.setWeight(QtGui.QFont.Bold)
+            f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 1.5)
+            p.setFont(f)
+            for (x, y, w, h), text in zip(self.rects, self.labels):
+                pt = QtCore.QPointF(self.off.x() + x * self.zoom + 10, self.off.y() + y * self.zoom + 22)
+                p.setPen(QtGui.QColor(0, 0, 0, 200))
+                p.drawText(pt + QtCore.QPointF(1, 1), text)
+                p.setPen(QtGui.QColor(THEME['accent']))
+                p.drawText(pt, text)
+
+    def wheelEvent(self, e):
+        if self.img is None:
+            return
+        f = 1.0015 ** e.angleDelta().y()
+        pos = e.position()
+        self.off = pos - (pos - self.off) * f
+        self.zoom *= f
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self._drag = e.position()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.off += e.position() - self._drag
+            self._drag = e.position()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+    def mouseDoubleClickEvent(self, e):
+        if not self.rects:
+            self.fit()
+            return
+        x = (e.position().x() - self.off.x()) / self.zoom
+        y = (e.position().y() - self.off.y()) / self.zoom
+        for i, (rx, ry, rw, rh) in enumerate(self.rects):
+            if rx <= x < rx + rw and ry <= y < ry + rh:
+                self.tileActivated.emit(i)
+                return
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_F:
+            self.fit()
+        else:
+            super().keyPressEvent(e)
+
+
+# --------------------------------------------------------------- main window
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1500, 950)
+        self.setAcceptDrops(True)
+        self.qs = QtCore.QSettings(APP_NAME, APP_NAME)
+        self.pool = QtCore.QThreadPool.globalInstance()
+        self._workers = set()
+
+        self.tiles = []
+        self.lo, self.hi = 0.0, 1.0
+        self.set_name = ""
+        self.src_dir = ""
+        self._full_lock = threading.Lock()
+        self._full_cache = None
+        self._preview_busy = False
+        self._queued = None
+        self._refit_pending = False
+        self._exporting = False
+        self._prev_intensity = None
+
+        self.view = ImageView()
+        self.view.tileActivated.connect(self.open_tile)
+
+        panel = QtWidgets.QWidget()
+        pl = QtWidgets.QVBoxLayout(panel)
+        pl.setContentsMargins(22, 20, 22, 20)
+        pl.setSpacing(14)
+        title = QtWidgets.QLabel("Curvex")
+        title.setObjectName("AppTitle")
+        sub = QtWidgets.QLabel("CAVITY · CONVEXITY · CURVATURE")
+        sub.setObjectName("AppSub")
+        texts = QtWidgets.QVBoxLayout()
+        texts.setSpacing(0)
+        texts.addWidget(title)
+        texts.addWidget(sub)
+        logo = QtWidgets.QLabel()
+        pm = QtGui.QPixmap(os.path.join(resource_dir(), "assets", "curvex_icon.png"))
+        if not pm.isNull():
+            dpr = self.devicePixelRatioF()
+            pm = pm.scaled(int(58 * dpr), int(58 * dpr), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(dpr)
+            logo.setPixmap(pm)
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(14)
+        head.addWidget(logo, 0, Qt.AlignVCenter)
+        head.addLayout(texts, 1)
+        pl.addLayout(head)
+
+        # --- input
+        g, gl = make_section("Input")
+        row = QtWidgets.QHBoxLayout()
+        b_files = QtWidgets.QPushButton("Open files…")
+        b_files.clicked.connect(self.open_files)
+        b_dir = QtWidgets.QPushButton("Open folder…")
+        b_dir.clicked.connect(self.open_folder)
+        row.addWidget(b_files)
+        row.addWidget(b_dir)
+        gl.addLayout(row)
+        self.info = QtWidgets.QLabel("No displacement loaded")
+        self.info.setWordWrap(True)
+        self.info.setObjectName("Info")
+        gl.addWidget(self.info)
+        self.load_bar = QtWidgets.QProgressBar()
+        self.load_bar.setVisible(False)
+        gl.addWidget(self.load_bar)
+        pl.addWidget(g)
+
+        # --- curvature
+        g, gl = make_section("Curvature")
+        self.s_fine_r = ParamSlider("Fine radius", 0.5, 64, 2.0, 2, True,
+                                    "Blur radius (px at full res) for small details")
+        self.s_fine_w = ParamSlider("Fine weight", 0, 2, 1.0, 2, False, "Contribution of the fine scale")
+        self.s_broad_r = ParamSlider("Broad radius", 2, 512, 16.0, 1, True,
+                                     "Blur radius (px at full res) for large forms")
+        self.s_broad_w = ParamSlider("Broad weight", 0, 2, 0.5, 2, False, "Contribution of the broad scale")
+        self.c_inv_h = QtWidgets.QCheckBox("Invert height (swap cavity / convexity)")
+        for w in (self.s_fine_r, self.s_fine_w, self.s_broad_r, self.s_broad_w, self.c_inv_h):
+            gl.addWidget(w)
+        pl.addWidget(g)
+
+        # --- shaping
+        g, gl = make_section("Levels")
+        row = QtWidgets.QHBoxLayout()
+        self.s_int = ParamSlider("Intensity", 0.01, 1e6, 1.0, 3, True, "Multiplier on the curvature")
+        b_auto = QtWidgets.QPushButton("Auto")
+        b_auto.setObjectName("Small")
+        b_auto.setToolTip("Compute intensity from the current tile at full resolution")
+        b_auto.clicked.connect(self.auto_level)
+        self.b_undo_int = QtWidgets.QPushButton("↺")
+        self.b_undo_int.setObjectName("Small")
+        self.b_undo_int.setToolTip("Restore the intensity you had before Auto")
+        self.b_undo_int.setEnabled(False)
+        self.b_undo_int.clicked.connect(self.undo_auto)
+        row.addWidget(self.s_int, 1)
+        row.addWidget(b_auto)
+        row.addWidget(self.b_undo_int)
+        gl.addLayout(row)
+        self.s_thr = ParamSlider("Threshold", 0, 0.95, 0.0, 3, False, "Values below this become black")
+        self.s_gamma = ParamSlider("Gamma", 0.1, 5, 1.0, 2, True, "<1 = brighter / wider, >1 = tighter")
+        self.c_inv_cav = QtWidgets.QCheckBox("Invert cavity (white = flat)")
+        self.c_inv_conv = QtWidgets.QCheckBox("Invert convexity (white = flat)")
+        for w in (self.s_thr, self.s_gamma, self.c_inv_cav, self.c_inv_conv):
+            gl.addWidget(w)
+        b_reset = QtWidgets.QPushButton("Reset to defaults")
+        b_reset.setObjectName("Small")
+        b_reset.setToolTip("Default radii, weights and levels, then Auto intensity")
+        b_reset.clicked.connect(self.reset_all)
+        gl.addWidget(b_reset, 0, Qt.AlignLeft)
+        pl.addWidget(g)
+
+        # --- view
+        g, gl = make_section("View", form=True)
+        mode_row = QtWidgets.QHBoxLayout()
+        self.b_grid = QtWidgets.QPushButton("UDIM grid")
+        self.b_single = QtWidgets.QPushButton("Single tile")
+        for b in (self.b_grid, self.b_single):
+            b.setCheckable(True)
+            b.setObjectName("Toggle")
+            mode_row.addWidget(b)
+        self.mode_group = QtWidgets.QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.b_grid)
+        self.mode_group.addButton(self.b_single)
+        self.b_grid.setChecked(True)
+        gl.addRow("Mode", mode_row)
+        self.cb_tile = QtWidgets.QComboBox()
+        gl.addRow("Tile", self.cb_tile)
+        self.cb_chan = QtWidgets.QComboBox()
+        self.cb_chan.addItems(["Cavity", "Convexity", "Curvature", "Source"])
+        gl.addRow("Channel", self.cb_chan)
+        self.cb_res = QtWidgets.QComboBox()
+        self.cb_res.addItems(["1K", "2K", "Full"])
+        self.cb_res.setCurrentIndex(1)
+        self.cb_res.setToolTip("Single tile preview resolution. Full refines after you stop dragging.")
+        gl.addRow("Preview res", self.cb_res)
+        pl.addWidget(g)
+
+        # --- export
+        g, gl = make_section("Export", form=True)
+        maps_row = QtWidgets.QHBoxLayout()
+        self.c_exp = {}
+        for m in MAP_NAMES:
+            c = QtWidgets.QCheckBox(m.capitalize())
+            c.setChecked(self.qs.value(f"exp_{m}", m != "curvature", type=bool))
+            self.c_exp[m] = c
+            maps_row.addWidget(c)
+        gl.addRow("Maps", maps_row)
+        self.cb_fmt = QtWidgets.QComboBox()
+        self.cb_fmt.addItems(list(EXPORT_FORMATS))
+        self.cb_fmt.setCurrentText(self.qs.value("format", "TIFF 16-bit"))
+        gl.addRow("Format", self.cb_fmt)
+        out_row = QtWidgets.QHBoxLayout()
+        self.e_out = QtWidgets.QLineEdit()
+        self.e_out.setPlaceholderText("Same folder as the input")
+        b_out = QtWidgets.QPushButton("…")
+        b_out.setFixedWidth(34)
+        b_out.setObjectName("Small")
+        b_out.clicked.connect(self.pick_out_dir)
+        out_row.addWidget(self.e_out, 1)
+        out_row.addWidget(b_out)
+        gl.addRow("Folder", out_row)
+        self.e_tpl = QtWidgets.QLineEdit(self.qs.value("template", "{name}_{map}.{udim}"))
+        self.e_tpl.setToolTip("Tokens: {name} {map} {udim}. The extension is added automatically.")
+        gl.addRow("Name", self.e_tpl)
+        self.l_example = QtWidgets.QLabel("")
+        self.l_example.setObjectName("Hint")
+        gl.addRow("", self.l_example)
+        self.b_export = QtWidgets.QPushButton("EXPORT")
+        self.b_export.setObjectName("Primary")
+        self.b_export.setMinimumHeight(40)
+        self.b_export.clicked.connect(self.export)
+        gl.addRow(self.b_export)
+        self.exp_bar = QtWidgets.QProgressBar()
+        self.exp_bar.setVisible(False)
+        gl.addRow(self.exp_bar)
+        pl.addWidget(g)
+        pl.addStretch(1)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(440)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        panel.setObjectName("Panel")
+        scroll.setObjectName("PanelScroll")
+        scroll.setMaximumWidth(540)
+
+        split = QtWidgets.QSplitter()
+        split.setHandleWidth(1)
+        split.addWidget(scroll)
+        split.addWidget(self.view)
+        split.setStretchFactor(1, 1)
+        self.setCentralWidget(split)
+        self.status = self.statusBar()
+        self.status.setSizeGripEnabled(False)
+        self.status.showMessage("Wheel = zoom · drag = pan · F = fit · double-click a UDIM to open it")
+
+        # timers
+        self._debounce = QtCore.QTimer(self, singleShot=True, interval=10)
+        self._debounce.timeout.connect(lambda: self._start_preview("fast"))
+        self._refine = QtCore.QTimer(self, singleShot=True, interval=400)
+        self._refine.timeout.connect(lambda: self._start_preview("full"))
+
+        # connections
+        for w in (self.s_fine_r, self.s_fine_w, self.s_broad_r, self.s_broad_w,
+                  self.s_int, self.s_thr, self.s_gamma):
+            w.valueChanged.connect(lambda *_: self.request_preview())
+        for c in (self.c_inv_h, self.c_inv_cav, self.c_inv_conv):
+            c.toggled.connect(lambda *_: self.request_preview())
+        self.cb_chan.currentIndexChanged.connect(lambda *_: self.request_preview())
+        self.cb_res.currentIndexChanged.connect(lambda *_: self.request_preview())
+        self.cb_tile.currentIndexChanged.connect(self._tile_changed)
+        self.b_grid.toggled.connect(lambda on: on and self.request_preview(refit=True))
+        self.b_single.toggled.connect(lambda on: on and self.request_preview(refit=True))
+        self.e_tpl.textChanged.connect(self._update_example)
+        self.cb_fmt.currentIndexChanged.connect(self._update_example)
+        for c in self.c_exp.values():
+            c.toggled.connect(self._update_example)
+
+    # ------------------------------------------------------------ helpers
+    def settings(self):
+        return Settings(
+            fine_radius=self.s_fine_r.value(), fine_weight=self.s_fine_w.value(),
+            broad_radius=self.s_broad_r.value(), broad_weight=self.s_broad_w.value(),
+            invert_height=self.c_inv_h.isChecked(), intensity=self.s_int.value(),
+            threshold=self.s_thr.value(), gamma=self.s_gamma.value(),
+            invert_cavity=self.c_inv_cav.isChecked(), invert_convexity=self.c_inv_conv.isChecked())
+
+    def run(self, fn, *args, done=None, error=None, progress=None, **kwargs):
+        w = Worker(fn, *args, **kwargs)
+        self._workers.add(w)
+
+        def _done(res):
+            self._workers.discard(w)
+            if done:
+                done(res)
+
+        def _err(msg):
+            self._workers.discard(w)
+            if error:
+                error(msg)
+            else:
+                QtWidgets.QMessageBox.critical(self, APP_NAME, msg)
+
+        w.signals.done.connect(_done)
+        w.signals.error.connect(_err)
+        if progress:
+            w.signals.progress.connect(progress)
+        self.pool.start(w)
+
+    def get_full(self, idx):
+        with self._full_lock:
+            if self._full_cache and self._full_cache[0] == idx:
+                return self._full_cache[1]
+        arr = read_height(self.tiles[idx].path)
+        with self._full_lock:
+            self._full_cache = (idx, arr)
+        return arr
+
+    def current_index(self):
+        return max(0, self.cb_tile.currentIndex())
+
+    # ------------------------------------------------------------- loading
+    def open_files(self):
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Open displacement", self.qs.value("last_dir", ""),
+            "Images (*.exr *.tif *.tiff *.png)")
+        if files:
+            self.load(files)
+
+    def open_folder(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Open UDIM folder", self.qs.value("last_dir", ""))
+        if d:
+            self.load([d])
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.load(paths)
+
+    def load(self, paths):
+        name, entries = gather_set(paths)
+        if not entries:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "No EXR / TIFF / PNG found.")
+            return
+        self.src_dir = os.path.dirname(entries[0][2])
+        self.qs.setValue("last_dir", self.src_dir)
+        self.set_name = name
+        self.load_bar.setVisible(True)
+        self.load_bar.setRange(0, len(entries))
+        self.load_bar.setValue(0)
+        self.info.setText(f"Loading {len(entries)} file(s)…")
+
+        def prog(i, n, msg):
+            self.load_bar.setValue(i)
+            if msg:
+                self.status.showMessage(msg)
+
+        def err(msg):
+            self.load_bar.setVisible(False)
+            self.info.setText("Load failed")
+            QtWidgets.QMessageBox.critical(self, APP_NAME, msg)
+
+        self.run(load_tiles, entries, done=self._loaded, error=err, progress=prog)
+
+    def _loaded(self, res):
+        tiles, lo, hi, first_full = res
+        self.tiles, self.lo, self.hi = tiles, lo, hi
+        with self._full_lock:
+            self._full_cache = (0, first_full)
+        self.load_bar.setVisible(False)
+        sizes = sorted({f"{t.w}×{t.h}" for t in tiles})
+        self.info.setText(f"<b>{self.set_name}</b><br>{len(tiles)} tile(s) · {', '.join(sizes)}"
+                          f"<br>height range {lo:.4g} … {hi:.4g}")
+        self.cb_tile.blockSignals(True)
+        self.cb_tile.clear()
+        self.cb_tile.addItems([t.label for t in tiles])
+        self.cb_tile.blockSignals(False)
+        (self.b_grid if len(tiles) > 1 else self.b_single).setChecked(True)
+        self._update_example()
+        # auto level on the first tile, then preview
+        s = self.settings()
+        self.run(lambda progress: auto_intensity(first_full, s, lo, hi),
+                 done=lambda r: (self.s_int.setValue(r[0], emit=False), self.request_preview(refit=True)))
+
+    def auto_level(self):
+        if not self.tiles:
+            return
+        idx = self.current_index()
+        s = self.settings()
+        self._prev_intensity = self.s_int.value()
+        self.status.showMessage("Auto level…")
+
+        def job(progress):
+            return auto_intensity(self.get_full(idx), s, self.lo, self.hi)
+
+        def done(r):
+            v, frac = r
+            self.s_int.setValue(v)
+            self.b_undo_int.setEnabled(True)
+            self.status.showMessage(f"Intensity {v:.3g} from tile {self.tiles[idx].label} "
+                                    f"({frac * 100:.0f}% of the pixels have detail)")
+
+        self.run(job, done=done)
+
+    def undo_auto(self):
+        if self._prev_intensity is not None:
+            self.s_int.setValue(self._prev_intensity)
+            self._prev_intensity = None
+            self.b_undo_int.setEnabled(False)
+
+    def reset_all(self):
+        d = Settings()
+        for w, v in ((self.s_fine_r, d.fine_radius), (self.s_fine_w, d.fine_weight),
+                     (self.s_broad_r, d.broad_radius), (self.s_broad_w, d.broad_weight),
+                     (self.s_thr, d.threshold), (self.s_gamma, d.gamma)):
+            w.setValue(v, emit=False)
+        for c in (self.c_inv_h, self.c_inv_cav, self.c_inv_conv):
+            c.blockSignals(True)
+            c.setChecked(False)
+            c.blockSignals(False)
+        if self.tiles:
+            self.auto_level()
+        else:
+            self.s_int.setValue(d.intensity, emit=False)
+
+    # ------------------------------------------------------------- preview
+    def _tile_changed(self, i):
+        if self.b_single.isChecked():
+            self.request_preview(refit=True)
+        else:
+            self.b_single.setChecked(True)
+
+    def open_tile(self, i):
+        self.cb_tile.blockSignals(True)
+        self.cb_tile.setCurrentIndex(i)
+        self.cb_tile.blockSignals(False)
+        if self.b_single.isChecked():
+            self.request_preview(refit=True)
+        else:
+            self.b_single.setChecked(True)
+
+    def request_preview(self, refit=False):
+        if not self.tiles:
+            return
+        self._refit_pending = self._refit_pending or refit
+        self._debounce.start()
+        if self.b_single.isChecked() and self.cb_res.currentText() == "Full":
+            self._refine.start()
+        else:
+            self._refine.stop()
+
+    def _start_preview(self, level):
+        if self._preview_busy:
+            self._queued = level
+            return
+        self._preview_busy = True
+        mode = "single" if self.b_single.isChecked() else "grid"
+        res = self.cb_res.currentText()
+        if level == "fast":
+            res = "2K" if res == "Full" else res
+        job = dict(mode=mode, idx=self.current_index(), res=res, s=self.settings(),
+                   chan=self.cb_chan.currentText().lower())
+        self.run(self._render, job, done=self._preview_done, error=self._preview_error)
+
+    def _render(self, job, progress):
+        t0 = time.perf_counter()
+        s, chan = job["s"], job["chan"]
+        if job["mode"] == "single":
+            t = self.tiles[job["idx"]]
+            if job["res"] == "Full":
+                h = self.get_full(job["idx"])
+            elif job["res"] == "1K":
+                h = downsize(t.mid, 1024)
+            else:
+                h = t.mid
+            img = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan))
+            rects, labels = [], []
+            res_txt = f"{h.shape[1]}×{h.shape[0]}"
+        else:
+            cell = max(max(t.grid.shape) for t in self.tiles)
+            us = [t.pos[0] for t in self.tiles]
+            vs = [t.pos[1] for t in self.tiles]
+            umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
+            gap = 6
+            cols, rows = umax - umin + 1, vmax - vmin + 1
+            img = np.full((rows * cell + (rows + 1) * gap, cols * cell + (cols + 1) * gap), 14, np.uint8)
+            rects, labels = [], []
+            for t in self.tiles:
+                h = t.grid
+                tile = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan))
+                x = gap + (t.pos[0] - umin) * (cell + gap)
+                y = gap + (vmax - t.pos[1]) * (cell + gap)
+                th, tw = tile.shape
+                img[y:y + th, x:x + tw] = tile
+                rects.append((x, y, tw, th))
+                labels.append(t.label)
+            res_txt = f"{len(self.tiles)} tiles"
+        ms = (time.perf_counter() - t0) * 1000
+        return dict(img=np.ascontiguousarray(img), rects=rects, labels=labels,
+                    info=f"{job['mode']} · {chan} · {res_txt} · {ms:.0f} ms")
+
+    def _preview_done(self, r):
+        img = r["img"]
+        h, w = img.shape
+        q = QtGui.QImage(img.data, w, h, w, QtGui.QImage.Format_Grayscale8).copy()
+        self.view.set_image(q, r["rects"], r["labels"], refit=self._refit_pending)
+        self._refit_pending = False
+        self.status.showMessage(r["info"])
+        self._preview_busy = False
+        if self._queued:
+            lvl, self._queued = self._queued, None
+            self._start_preview(lvl)
+
+    def _preview_error(self, msg):
+        self._preview_busy = False
+        self._queued = None
+        QtWidgets.QMessageBox.critical(self, APP_NAME, msg)
+
+    # -------------------------------------------------------------- export
+    def pick_out_dir(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Output folder", self.e_out.text() or self.src_dir)
+        if d:
+            self.e_out.setText(d)
+
+    def _update_example(self, *_):
+        if not self.tiles:
+            self.l_example.setText("")
+            return
+        ext = EXPORT_FORMATS[self.cb_fmt.currentText()][0]
+        maps = [m for m, c in self.c_exp.items() if c.isChecked()] or ["cavity"]
+        t = self.tiles[0]
+        self.l_example.setText("e.g. " + build_output_name(self.e_tpl.text(), t.name, maps[0], t.udim, ext))
+
+    def export(self):
+        if not self.tiles or self._exporting:
+            return
+        maps = [m for m, c in self.c_exp.items() if c.isChecked()]
+        if not maps:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "Select at least one map to export.")
+            return
+        ext, kind = EXPORT_FORMATS[self.cb_fmt.currentText()]
+        outdir = self.e_out.text().strip() or self.src_dir
+        tpl = self.e_tpl.text().strip() or "{name}_{map}.{udim}"
+        for k, v in (("template", tpl), ("format", self.cb_fmt.currentText())):
+            self.qs.setValue(k, v)
+        for m, c in self.c_exp.items():
+            self.qs.setValue(f"exp_{m}", c.isChecked())
+
+        jobs = [(t, m, os.path.join(outdir, build_output_name(tpl, t.name, m, t.udim, ext)))
+                for t in self.tiles for m in maps]
+        src = {os.path.normcase(os.path.abspath(t.path)) for t in self.tiles}
+        if any(os.path.normcase(os.path.abspath(p)) in src for _, _, p in jobs):
+            QtWidgets.QMessageBox.critical(self, APP_NAME, "The output name would overwrite the input files.")
+            return
+        existing = [p for _, _, p in jobs if os.path.exists(p)]
+        if existing:
+            r = QtWidgets.QMessageBox.question(
+                self, APP_NAME, f"{len(existing)} file(s) already exist in the output folder. Overwrite?")
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+        os.makedirs(outdir, exist_ok=True)
+
+        s, lo, hi = self.settings(), self.lo, self.hi
+        tiles = list(self.tiles)
+
+        def job(progress):
+            R = max(hi - lo, 1e-8)
+            written, errors = 0, []
+            for i, t in enumerate(tiles):
+                progress(i, len(tiles), f"Exporting {t.label}")
+                try:
+                    d = raw_detail(read_height(t.path), s, 1.0)
+                    d *= s.intensity / R
+                    out = maps_from_detail(d, s, maps)
+                    for m in maps:
+                        name = build_output_name(tpl, t.name, m, t.udim, ext)
+                        write_map(os.path.join(outdir, name), out[m], kind)
+                        written += 1
+                except Exception as e:
+                    errors.append(f"{t.label}: {e}")
+            progress(len(tiles), len(tiles), "")
+            return written, errors
+
+        self._exporting = True
+        self.b_export.setEnabled(False)
+        self.exp_bar.setVisible(True)
+        self.exp_bar.setRange(0, len(tiles))
+        self.exp_bar.setValue(0)
+
+        def prog(i, n, msg):
+            self.exp_bar.setValue(i)
+            if msg:
+                self.status.showMessage(msg)
+
+        def finish(res=None, msg=None):
+            self._exporting = False
+            self.b_export.setEnabled(True)
+            self.exp_bar.setVisible(False)
+            if msg:
+                QtWidgets.QMessageBox.critical(self, APP_NAME, msg)
+                return
+            written, errors = res
+            text = f"Exported {written} file(s) to\n{outdir}"
+            if errors:
+                text += "\n\nErrors:\n" + "\n".join(errors)
+                QtWidgets.QMessageBox.warning(self, APP_NAME, text)
+            else:
+                self.status.showMessage(text.replace("\n", " "))
+                QtWidgets.QMessageBox.information(self, APP_NAME, text)
+
+        self.run(job, done=lambda r: finish(r), error=lambda m: finish(msg=m), progress=prog)
+
+
+# ------------------------------------------------------------------- theme
+# Matches riccardocolombo.xyz: warm near-black, cream text, copper accent,
+# Bebas Neue titles, Karla body, pill buttons.
+THEME = {
+    "bg": "#151513",
+    "panel": "#181816",
+    "view": "#0e0e0d",
+    "field": "#1f1e1b",
+    "border": "#2d2b27",
+    "border_hi": "#4a4640",
+    "text": "#ebe5d9",
+    "muted": "#8e887d",
+    "accent": "#c97b52",
+    "accent_fill": "#3b281d",
+}
+FONTS = {"title": "Bebas Neue", "body": "Karla"}
+
+
+def resource_dir():
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_fonts():
+    fdir = os.path.join(resource_dir(), "fonts")
+    for key, fn in (("title", "BebasNeue-Regular.ttf"), ("body", "Karla.ttf")):
+        fid = QtGui.QFontDatabase.addApplicationFont(os.path.join(fdir, fn))
+        fams = QtGui.QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        if fams:
+            FONTS[key] = fams[0]
+        elif key == "title":
+            FONTS[key] = "Impact"
+        else:
+            FONTS[key] = "Segoe UI"
+
+
+def make_section(title, form=False):
+    w = QtWidgets.QWidget()
+    w.setObjectName("Section")
+    v = QtWidgets.QVBoxLayout(w)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(10)
+    t = QtWidgets.QLabel(title.upper())
+    t.setObjectName("SectionTitle")
+    f = QtGui.QFont(FONTS["body"], 9)
+    f.setWeight(QtGui.QFont.DemiBold)
+    f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 2.4)
+    t.setFont(f)
+    line = QtWidgets.QFrame()
+    line.setObjectName("SectionLine")
+    line.setFixedHeight(1)
+    v.addWidget(line)
+    v.addWidget(t)
+    if form:
+        lay = QtWidgets.QFormLayout()
+        lay.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        lay.setHorizontalSpacing(14)
+        lay.setVerticalSpacing(10)
+    else:
+        lay = QtWidgets.QVBoxLayout()
+        lay.setSpacing(8)
+    v.addLayout(lay)
+    return w, lay
+
+
+def apply_theme(app):
+    load_fonts()
+    app.setStyle("Fusion")
+    T = THEME
+    pal = QtGui.QPalette()
+    for role, c in ((QtGui.QPalette.Window, T["bg"]), (QtGui.QPalette.WindowText, T["text"]),
+                    (QtGui.QPalette.Base, T["field"]), (QtGui.QPalette.AlternateBase, T["panel"]),
+                    (QtGui.QPalette.Text, T["text"]), (QtGui.QPalette.Button, T["field"]),
+                    (QtGui.QPalette.ButtonText, T["text"]), (QtGui.QPalette.Highlight, T["accent"]),
+                    (QtGui.QPalette.HighlightedText, "#111111"), (QtGui.QPalette.ToolTipBase, T["field"]),
+                    (QtGui.QPalette.ToolTipText, T["text"]), (QtGui.QPalette.PlaceholderText, T["muted"])):
+        pal.setColor(role, QtGui.QColor(c))
+    app.setPalette(pal)
+    f = QtGui.QFont(FONTS["body"], 10)
+    app.setFont(f)
+    import tempfile
+    arrow = os.path.join(tempfile.gettempdir(), "curvex_arrow.svg")
+    try:
+        with open(arrow, "w") as fh:
+            fh.write('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="6" viewBox="0 0 10 6">'
+                     f'<path d="M1 1l4 4 4-4" fill="none" stroke="{T["muted"]}" stroke-width="1.5"/></svg>')
+    except OSError:
+        pass
+    arrow = arrow.replace("\\", "/")
+    app.setStyleSheet(f"""
+    QMainWindow, QWidget#Panel {{ background: {T['panel']}; }}
+    QScrollArea#PanelScroll {{ background: {T['panel']}; border: none;
+        border-right: 1px solid {T['border']}; }}
+    QSplitter::handle {{ background: {T['border']}; }}
+    QLabel {{ color: {T['text']}; }}
+    QLabel#AppTitle {{ font-family: "{FONTS['title']}"; font-size: 44px; color: {T['text']};
+        padding: 0; margin: 0; }}
+    QLabel#AppSub {{ color: {T['muted']}; font-size: 11px; letter-spacing: 2px; }}
+    QLabel#SectionTitle {{ color: {T['accent']}; padding-top: 2px; }}
+    QFrame#SectionLine {{ background: {T['border']}; border: none; }}
+    QWidget#Section QLabel {{ color: {T['muted']}; }}
+    QWidget#Section QLabel#SectionTitle {{ color: {T['accent']}; }}
+    QWidget#Section QLabel#Info {{ color: {T['text']}; }}
+    QWidget#Section QLabel#Hint {{ color: {T['muted']}; font-size: 11px; }}
+
+    QPushButton {{ background: transparent; color: {T['text']}; border: 1px solid {T['border_hi']};
+        border-radius: 17px; padding: 7px 18px; min-height: 20px; }}
+    QPushButton:hover {{ border-color: {T['text']}; }}
+    QPushButton:pressed {{ background: {T['field']}; }}
+    QPushButton#Small {{ padding: 4px 12px; border-radius: 14px; min-height: 18px; }}
+    QPushButton#Toggle {{ padding: 6px 14px; }}
+    QPushButton#Toggle:checked {{ background: {T['accent_fill']}; border-color: {T['accent']}; }}
+    QPushButton#Primary {{ background: {T['accent_fill']}; border: 1px solid {T['accent']};
+        border-radius: 20px; font-weight: 700; letter-spacing: 2px; }}
+    QPushButton#Primary:hover {{ background: #4a3224; }}
+    QPushButton#Primary:disabled {{ color: {T['muted']}; border-color: {T['border_hi']};
+        background: transparent; }}
+
+    QDoubleSpinBox, QLineEdit, QComboBox {{ background: {T['field']}; color: {T['text']};
+        border: 1px solid {T['border']}; border-radius: 6px; padding: 5px 8px;
+        selection-background-color: {T['accent']}; selection-color: #111; }}
+    QDoubleSpinBox:focus, QLineEdit:focus, QComboBox:focus {{ border-color: {T['accent']}; }}
+    QComboBox::drop-down {{ border: none; width: 22px; }}
+    QComboBox::down-arrow {{ image: url("{arrow}"); width: 10px; height: 6px; margin-right: 10px; }}
+    QComboBox QAbstractItemView {{ background: {T['field']}; color: {T['text']};
+        border: 1px solid {T['border_hi']}; selection-background-color: {T['accent_fill']};
+        selection-color: {T['text']}; outline: none; }}
+
+    QSlider::groove:horizontal {{ height: 2px; background: {T['border_hi']}; border-radius: 1px; }}
+    QSlider::sub-page:horizontal {{ background: {T['accent']}; border-radius: 1px; }}
+    QSlider::handle:horizontal {{ background: {T['text']}; width: 12px; height: 12px;
+        margin: -5px 0; border-radius: 6px; }}
+    QSlider::handle:horizontal:hover {{ background: #ffffff; }}
+
+    QCheckBox {{ color: {T['text']}; spacing: 8px; }}
+    QCheckBox::indicator {{ width: 13px; height: 13px; border: 1px solid {T['border_hi']};
+        border-radius: 3px; background: {T['field']}; }}
+    QCheckBox::indicator:checked {{ background: {T['accent']}; border-color: {T['accent']}; }}
+
+    QProgressBar {{ background: {T['field']}; border: none; border-radius: 2px; height: 4px;
+        max-height: 4px; color: transparent; }}
+    QProgressBar::chunk {{ background: {T['accent']}; border-radius: 2px; }}
+
+    QStatusBar {{ background: {T['bg']}; color: {T['muted']}; border-top: 1px solid {T['border']};
+        font-size: 11px; }}
+    QToolTip {{ background: {T['field']}; color: {T['text']}; border: 1px solid {T['border_hi']};
+        padding: 4px 6px; }}
+    QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
+    QScrollBar::handle:vertical {{ background: {T['border_hi']}; border-radius: 4px; min-height: 30px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    QMessageBox {{ background: {T['panel']}; }}
+    """)
+
+def main():
+    if sys.platform == "win32":  # own taskbar icon instead of the Python one
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Curvex.Curvex")
+        except Exception:
+            pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setWindowIcon(QtGui.QIcon(os.path.join(resource_dir(), "assets", "curvex_icon.png")))
+    apply_theme(app)
+    w = MainWindow()
+    w.show()
+    args = [a for a in sys.argv[1:] if os.path.exists(a)]
+    if args:
+        QtCore.QTimer.singleShot(0, lambda: w.load(args))
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,1 +1,103 @@
-# curvex
+<p align="center">
+  <img src="assets/curvex_logo_wide.png" alt="Curvex" width="520">
+</p>
+
+<p align="center"><b>Cavity · Convexity · Curvature maps from displacement — UDIM aware, live preview.</b></p>
+
+---
+
+Curvex is a small standalone tool that turns a displacement / height map into **cavity**, **convexity** and **curvature** masks, with a real-time preview and batch export of whole UDIM sets.
+
+I built it because the only thing I was opening Substance Designer for was extracting cavity maps from my creature displacements. Curvex does just that, quickly.
+
+> **Made with AI.** Curvex was developed together with [Claude](https://claude.ai), Anthropic's AI assistant. I defined what the tool should do, the workflow, the interface and the logo, and tested it on my own assets; the code was written with Claude.
+
+![Curvex screenshot](assets/screenshot.png)
+
+## Features
+
+- **Displacement in, masks out**: EXR (16/32-bit float), TIFF and PNG (8/16-bit).
+- **UDIM aware**: open one tile and the whole sequence is loaded. View every tile in its UV layout, or double-click a tile to inspect it on its own.
+- **Live preview** while dragging the sliders. In *Full* mode the single-tile view refines to full resolution when you stop.
+- **Two scales** (fine detail and broad forms), each with its own radius and weight.
+- **Levels**: intensity with *Auto* level, threshold, gamma, invert options.
+- **Batch export** of every tile: EXR 32/16-bit, TIFF 16-bit, PNG 16/8-bit, with a customizable naming template (`{name}_{map}.{udim}`).
+- Works with displacements centred on 0 or 0.5: the result is the same.
+
+## Installation
+
+### Option A — download the app (recommended)
+
+No Python needed. Go to the [Releases](../../releases) page and pick the file for you:
+
+| File | For |
+|---|---|
+| `Curvex-Setup-x.y.z.exe` | **Windows, installer** — recommended |
+| `Curvex-windows.zip` | **Windows, portable** — no installation, runs from any folder or USB drive |
+| `Curvex-linux.tar.gz` | **Linux** |
+
+**Windows — installer**
+
+1. Download `Curvex-Setup-x.y.z.exe` and run it.
+2. Follow the wizard: choose the install folder and, if you like, a desktop shortcut. No admin rights needed.
+3. Launch Curvex from the Start menu. To remove it: *Settings → Apps → Curvex → Uninstall*.
+
+> **Windows SmartScreen.** The app is not code-signed, so the first time Windows may show *"Windows protected your PC"*. Click **More info → Run anyway**.
+
+**Windows — portable** (no install)
+
+Handy on studio or work machines where you are not allowed to install software, or to carry Curvex on a USB drive.
+
+1. Download `Curvex-windows.zip` and extract it anywhere.
+2. Run `Curvex\Curvex.exe`. Keep the executable next to its `_internal` folder.
+3. To remove it, just delete the folder.
+
+**Linux**
+
+Download `Curvex-linux.tar.gz`, extract it and run `./Curvex/Curvex` from a terminal.
+
+> **Missing Qt library.** On some distributions (e.g. Ubuntu 22.04+) Qt needs one extra system package. If the app does not start, run `sudo apt install libxcb-cursor0` and try again.
+
+### Option B — run from source
+
+Requires **Python 3.10 or newer**. On Windows, tick *"Add python.exe to PATH"* when installing Python from [python.org](https://www.python.org/downloads/).
+
+1. Download this repository: green **Code** button → **Download ZIP**, then extract it (or `git clone` it).
+2. Start Curvex:
+   - **Windows**: double-click `Run_Curvex.bat`.
+   - **Linux / macOS**: in a terminal, run `./run_curvex.sh`.
+
+The first launch creates a local Python environment (`.venv`) and installs the dependencies, which takes a few minutes. After that Curvex opens immediately. macOS should work from source but has not been tested.
+
+**Build your own executable (optional)**: run `Build_exe.bat` on Windows or `./build_linux.sh` on Linux after the first launch. The result is in `dist/Curvex/`. Ignore the `build/` folder: it only holds temporary files.
+
+**Build the Windows installer (optional)**: install [Inno Setup 6](https://jrsoftware.org/isdl.php), run `Build_exe.bat`, then `Build_installer.bat`. The installer is written to `dist/Curvex-Setup-x.y.z.exe`. Releases on GitHub build it automatically.
+
+## Usage
+
+1. Drag a displacement file, several files or a folder onto the window (or use *Open files…* / *Open folder…*).
+2. Pick the channel to preview: Cavity, Convexity, Curvature or Source.
+3. Tune the radii and weights, press **Auto** for a starting intensity, then refine with Threshold and Gamma.
+4. Choose maps, format, output folder and naming, then **Export**.
+
+Viewer: mouse wheel to zoom, drag to pan, `F` to fit, double-click a UDIM to open it.
+
+## How it works
+
+Curvature is computed as a multi-scale difference of Gaussians on the height:
+
+```
+detail = Σ weight_i · (height − gaussian(height, radius_i))
+```
+
+Negative detail is cavity, positive detail is convexity; the curvature map combines both around mid-grey. Radii are expressed in pixels at full resolution, so the preview matches the export. Each UDIM tile is processed independently with reflected borders, because neighbouring UDIMs are not contiguous on the mesh.
+
+## Built with
+
+Developed with [Claude](https://claude.ai) (Anthropic).  
+[PySide6](https://doc.qt.io/qtforpython/) · [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) · [OpenCV](https://opencv.org/) · [NumPy](https://numpy.org/)
+Fonts: [Bebas Neue](https://fonts.google.com/specimen/Bebas+Neue) and [Karla](https://fonts.google.com/specimen/Karla), SIL Open Font License (see `fonts/`).
+
+## License
+
+MIT © Riccardo Colombo — [riccardocolombo.xyz](https://www.riccardocolombo.xyz/)
