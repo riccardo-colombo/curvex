@@ -93,9 +93,11 @@ def write_map(path, arr, kind):
             data, fmt = np.ascontiguousarray(arr, dtype=np.float32), oiio.HALF
         else:
             data, fmt = np.ascontiguousarray(arr, dtype=np.float32), oiio.FLOAT
-        h, w = data.shape
-        spec = oiio.ImageSpec(w, h, 1, fmt)
-        spec.channelnames = ("Y",)
+        if data.ndim == 2:
+            data = data[..., None]
+        h, w, nc = data.shape
+        spec = oiio.ImageSpec(w, h, nc, fmt)
+        spec.channelnames = ("Y",) if nc == 1 else ("R", "G", "B")
         if ext == ".exr":
             spec.attribute("compression", "zip")
         elif ext in (".tif", ".tiff"):
@@ -103,7 +105,7 @@ def write_map(path, arr, kind):
         out = oiio.ImageOutput.create(path)
         if out is None or not out.open(path, spec):
             raise IOError(f"Cannot write {os.path.basename(path)}: {oiio.geterror()}")
-        ok = out.write_image(np.ascontiguousarray(data[..., None]))  # OIIO wants (h, w, c)
+        ok = out.write_image(np.ascontiguousarray(data))  # OIIO wants (h, w, c)
         out.close()
         if not ok:
             raise IOError(f"Cannot write {os.path.basename(path)}: {oiio.geterror()}")
@@ -122,6 +124,8 @@ def write_map(path, arr, kind):
         img = (np.clip(arr, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
     else:
         img = (np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if img.ndim == 3:
+        img = np.ascontiguousarray(img[..., ::-1])  # RGB -> BGR for OpenCV
     ok, buf = cv2.imencode(ext, img, params)
     if not ok:
         raise IOError(f"Cannot encode {os.path.basename(path)}")
@@ -274,11 +278,22 @@ def maps_from_detail(d, s, which):
     return out
 
 
-def compute_channel(h, s, scale, lo, hi, channel):
+PACK_CHOICES = ("cavity", "convexity", "curvature", "black")
+
+
+def pack_rgb(maps, pack, shape):
+    """Stack three maps into one RGB array. pack = (r, g, b) map names; 'black' = empty channel."""
+    chans = [maps[c] if c in maps else np.zeros(shape, np.float32) for c in pack]
+    return np.dstack(chans).astype(np.float32)
+
+
+def compute_channel(h, s, scale, lo, hi, channel, pack=("cavity", "convexity", "curvature")):
     R = max(hi - lo, 1e-8)
     if channel == "source":
         return (h - lo) / R
     d = raw_detail(h, s, scale) * (s.intensity / R)
+    if channel == "packed rgb":
+        return pack_rgb(maps_from_detail(d, s, set(pack)), pack, h.shape)
     return maps_from_detail(d, s, (channel,))[channel]
 
 
@@ -428,6 +443,25 @@ class ParamSlider(QtWidgets.QWidget):
         self.slider.blockSignals(False)
         if emit:
             self.valueChanged.emit(self.spin.value())
+
+
+class VersionSpin(QtWidgets.QSpinBox):
+    """v001, v002, ..."""
+    def __init__(self):
+        super().__init__()
+        self.setRange(1, 999)
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.UpDownArrows)
+        self.setMinimumWidth(90)
+
+    def textFromValue(self, v):
+        return f"v{v:03d}"
+
+    def valueFromText(self, text):
+        digits = "".join(ch for ch in text if ch.isdigit())
+        return int(digits) if digits else 1
+
+    def validate(self, text, pos):
+        return (QtGui.QValidator.Acceptable, text, pos)
 
 
 class ImageView(QtWidgets.QWidget):
@@ -670,7 +704,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_tile = QtWidgets.QComboBox()
         gl.addRow("Tile", self.cb_tile)
         self.cb_chan = QtWidgets.QComboBox()
-        self.cb_chan.addItems(["Cavity", "Convexity", "Curvature", "Source"])
+        self.cb_chan.addItems(["Cavity", "Convexity", "Curvature", "Packed RGB", "Source"])
         gl.addRow("Channel", self.cb_chan)
         self.cb_res = QtWidgets.QComboBox()
         self.cb_res.addItems(["1K", "2K", "Full"])
@@ -689,6 +723,33 @@ class MainWindow(QtWidgets.QMainWindow):
             self.c_exp[m] = c
             maps_row.addWidget(c)
         gl.addRow("Maps", maps_row)
+        self.c_pack = QtWidgets.QCheckBox("Packed RGB  (one file, a map per channel)")
+        self.c_pack.setChecked(self.qs.value("exp_packed", False, type=bool))
+        self.c_pack.setToolTip("One RGB file with a different map in each channel")
+        gl.addRow("", self.c_pack)
+        pack_row = QtWidgets.QHBoxLayout()
+        pack_row.setSpacing(0)
+        self.cb_pack = []
+        defaults = ("cavity", "convexity", "curvature")
+        for i, (ch, d) in enumerate(zip("RGB", defaults)):
+            lab = QtWidgets.QLabel(ch)
+            lab.setStyleSheet({"R": "color:#d86a5a;", "G": "color:#7fb07a;", "B": "color:#6f9fd8;"}[ch] + "font-weight:700;")
+            lab.setFixedWidth(16)
+            cb = QtWidgets.QComboBox()
+            cb.addItems([c.capitalize() for c in PACK_CHOICES])
+            cb.setCurrentText(str(self.qs.value(f"pack_{ch}", d)).capitalize())
+            cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(5)
+            if i:
+                pack_row.addSpacing(14)
+            pack_row.addWidget(lab)
+            pack_row.addSpacing(4)
+            pack_row.addWidget(cb, 1)
+            self.cb_pack.append(cb)
+        gl.addRow("", pack_row)
+        self.c_pack.toggled.connect(lambda on: [cb.setEnabled(on) for cb in self.cb_pack])
+        for cb in self.cb_pack:
+            cb.setEnabled(self.c_pack.isChecked())
         self.cb_fmt = QtWidgets.QComboBox()
         self.cb_fmt.addItems(list(EXPORT_FORMATS))
         self.cb_fmt.setCurrentText(self.qs.value("format", "TIFF 16-bit"))
@@ -700,15 +761,36 @@ class MainWindow(QtWidgets.QMainWindow):
         b_out.setFixedWidth(34)
         b_out.setObjectName("Small")
         b_out.clicked.connect(self.pick_out_dir)
+        out_row.setSpacing(10)
         out_row.addWidget(self.e_out, 1)
         out_row.addWidget(b_out)
         gl.addRow("Folder", out_row)
-        self.e_tpl = QtWidgets.QLineEdit(self.qs.value("template", "{name}_{map}.{udim}"))
-        self.e_tpl.setToolTip("Tokens: {name} {map} {udim}. The extension is added automatically.")
-        gl.addRow("Name", self.e_tpl)
+        self.e_base = QtWidgets.QLineEdit()
+        self.e_base.setPlaceholderText("Name of the input files")
+        self.e_base.setToolTip("Base name used for {name}, e.g. Dragon")
+        gl.addRow("Name", self.e_base)
+        ver_row = QtWidgets.QHBoxLayout()
+        ver_row.setSpacing(10)
+        self.c_ver = QtWidgets.QCheckBox("Add version")
+        self.c_ver.setChecked(self.qs.value("ver_on", False, type=bool))
+        self.sp_ver = VersionSpin()
+        self.sp_ver.setValue(int(self.qs.value("ver_num", 1)))
+        self.sp_ver.setEnabled(self.c_ver.isChecked())
+        self.c_ver.toggled.connect(self.sp_ver.setEnabled)
+        self.c_ver.toggled.connect(self._update_example)
+        self.sp_ver.valueChanged.connect(self._update_example)
+        ver_row.addWidget(self.c_ver)
+        ver_row.addWidget(self.sp_ver)
+        ver_row.addStretch(1)
+        gl.addRow("Version", ver_row)
+        self.cb_scope = QtWidgets.QComboBox()
+        self.cb_scope.addItems(["All tiles", "Current tile"])
+        self.cb_scope.currentIndexChanged.connect(self._update_example)
+        gl.addRow("Tiles", self.cb_scope)
         self.l_example = QtWidgets.QLabel("")
-        self.l_example.setObjectName("Hint")
-        gl.addRow("", self.l_example)
+        self.l_example.setObjectName("ExportSummary")
+        self.l_example.setWordWrap(True)
+        gl.addRow(self.l_example)
         self.b_export = QtWidgets.QPushButton("EXPORT")
         self.b_export.setObjectName("Primary")
         self.b_export.setMinimumHeight(40)
@@ -723,17 +805,19 @@ class MainWindow(QtWidgets.QMainWindow):
         scroll = QtWidgets.QScrollArea()
         scroll.setWidget(panel)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setMinimumWidth(440)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         panel.setObjectName("Panel")
         scroll.setObjectName("PanelScroll")
-        scroll.setMaximumWidth(540)
+        scroll.setMaximumWidth(600)
 
         split = QtWidgets.QSplitter()
         split.setHandleWidth(1)
         split.addWidget(scroll)
         split.addWidget(self.view)
         split.setStretchFactor(1, 1)
+        split.setSizes([560, 1040])
         self.setCentralWidget(split)
         self.status = self.statusBar()
         self.status.setSizeGripEnabled(False)
@@ -756,10 +840,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_tile.currentIndexChanged.connect(self._tile_changed)
         self.b_grid.toggled.connect(lambda on: on and self.request_preview(refit=True))
         self.b_single.toggled.connect(lambda on: on and self.request_preview(refit=True))
-        self.e_tpl.textChanged.connect(self._update_example)
+        self.e_base.textChanged.connect(self._update_example)
         self.cb_fmt.currentIndexChanged.connect(self._update_example)
         for c in self.c_exp.values():
             c.toggled.connect(self._update_example)
+        self.c_pack.toggled.connect(self._update_example)
+        for cb in self.cb_pack:
+            cb.currentIndexChanged.connect(lambda *_: self.cb_chan.currentText() == "Packed RGB" and self.request_preview())
 
     # ------------------------------------------------------------ helpers
     def settings(self):
@@ -860,6 +947,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sizes = sorted({f"{t.w}×{t.h}" for t in tiles})
         self.info.setText(f"<b>{self.set_name}</b><br>{len(tiles)} tile(s) · {', '.join(sizes)}"
                           f"<br>height range {lo:.4g} … {hi:.4g}")
+        self.e_base.setText(self.set_name if all(t.udim is not None for t in tiles) or len(tiles) == 1 else "")
         self.cb_tile.blockSignals(True)
         self.cb_tile.clear()
         self.cb_tile.addItems([t.label for t in tiles])
@@ -919,6 +1007,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------- preview
     def _tile_changed(self, i):
+        self._update_example()
         if self.b_single.isChecked():
             self.request_preview(refit=True)
         else:
@@ -928,6 +1017,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_tile.blockSignals(True)
         self.cb_tile.setCurrentIndex(i)
         self.cb_tile.blockSignals(False)
+        self._update_example()
         if self.b_single.isChecked():
             self.request_preview(refit=True)
         else:
@@ -953,7 +1043,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if level == "fast":
             res = "2K" if res == "Full" else res
         job = dict(mode=mode, idx=self.current_index(), res=res, s=self.settings(),
-                   chan=self.cb_chan.currentText().lower())
+                   chan=self.cb_chan.currentText().lower(), pack=self.pack())
         self.run(self._render, job, done=self._preview_done, error=self._preview_error)
 
     def _render(self, job, progress):
@@ -967,7 +1057,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 h = downsize(t.mid, 1024)
             else:
                 h = t.mid
-            img = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan))
+            img = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"]))
             rects, labels = [], []
             res_txt = f"{h.shape[1]}×{h.shape[0]}"
         else:
@@ -977,14 +1067,15 @@ class MainWindow(QtWidgets.QMainWindow):
             umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
             gap = 6
             cols, rows = umax - umin + 1, vmax - vmin + 1
-            img = np.full((rows * cell + (rows + 1) * gap, cols * cell + (cols + 1) * gap), 14, np.uint8)
+            shape = (rows * cell + (rows + 1) * gap, cols * cell + (cols + 1) * gap)
+            img = np.full(shape + ((3,) if chan == "packed rgb" else ()), 14, np.uint8)
             rects, labels = [], []
             for t in self.tiles:
                 h = t.grid
-                tile = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan))
+                tile = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"]))
                 x = gap + (t.pos[0] - umin) * (cell + gap)
                 y = gap + (vmax - t.pos[1]) * (cell + gap)
-                th, tw = tile.shape
+                th, tw = tile.shape[:2]
                 img[y:y + th, x:x + tw] = tile
                 rects.append((x, y, tw, th))
                 labels.append(t.label)
@@ -995,8 +1086,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _preview_done(self, r):
         img = r["img"]
-        h, w = img.shape
-        q = QtGui.QImage(img.data, w, h, w, QtGui.QImage.Format_Grayscale8).copy()
+        h, w = img.shape[:2]
+        if img.ndim == 3:
+            q = QtGui.QImage(img.data, w, h, w * 3, QtGui.QImage.Format_RGB888).copy()
+        else:
+            q = QtGui.QImage(img.data, w, h, w, QtGui.QImage.Format_Grayscale8).copy()
         self.view.set_image(q, r["rects"], r["labels"], refit=self._refit_pending)
         self._refit_pending = False
         self.status.showMessage(r["info"])
@@ -1016,32 +1110,81 @@ class MainWindow(QtWidgets.QMainWindow):
         if d:
             self.e_out.setText(d)
 
+    def template(self):
+        ver = f"_v{self.sp_ver.value():03d}" if self.c_ver.isChecked() else ""
+        return "{name}_{map}" + ver + ".{udim}"
+
+    def export_tiles(self):
+        if self.cb_scope.currentIndex() == 1 and self.tiles:
+            return [self.tiles[self.current_index()]]
+        return list(self.tiles)
+
+    def _update_scope_labels(self):
+        if not self.tiles:
+            return
+        self.cb_scope.setItemText(0, f"All tiles ({len(self.tiles)})")
+        self.cb_scope.setItemText(1, f"Current tile ({self.tiles[self.current_index()].label})")
+
+    def out_name(self, t):
+        base = clean_name(self.e_base.text().strip())
+        if not base:
+            return t.name
+        if t.udim is None and len(self.tiles) > 1:  # several separate files: keep each own name
+            return f"{base}_{t.name}"
+        return base
+
+    def pack(self):
+        return tuple(cb.currentText().lower() for cb in self.cb_pack)
+
+    def export_maps(self):
+        maps = [m for m, c in self.c_exp.items() if c.isChecked()]
+        if self.c_pack.isChecked():
+            maps.append("packed")
+        return maps
+
     def _update_example(self, *_):
         if not self.tiles:
             self.l_example.setText("")
             return
         ext = EXPORT_FORMATS[self.cb_fmt.currentText()][0]
-        maps = [m for m, c in self.c_exp.items() if c.isChecked()] or ["cavity"]
-        t = self.tiles[0]
-        self.l_example.setText("e.g. " + build_output_name(self.e_tpl.text(), t.name, maps[0], t.udim, ext))
+        maps = self.export_maps()
+        self._update_scope_labels()
+        tiles = self.export_tiles()
+        t = tiles[0]
+        if not maps:
+            self.l_example.setText("Select at least one map")
+            return
+        n = len(maps) * len(tiles)
+        ex = build_output_name(self.template(), self.out_name(t), maps[0], t.udim, ext)
+        self.l_example.setText(
+            f"<span style='color:{THEME['accent']}; font-weight:700;'>{n} files</span>"
+            f"<span style='color:{THEME['muted']};'>  ·  {len(tiles)} tile(s) × {', '.join(maps)}</span><br>"
+            f"<span style='color:{THEME['text']};'>{ex}</span>")
 
     def export(self):
         if not self.tiles or self._exporting:
             return
-        maps = [m for m, c in self.c_exp.items() if c.isChecked()]
+        maps = self.export_maps()
         if not maps:
             QtWidgets.QMessageBox.warning(self, APP_NAME, "Select at least one map to export.")
             return
         ext, kind = EXPORT_FORMATS[self.cb_fmt.currentText()]
         outdir = self.e_out.text().strip() or self.src_dir
-        tpl = self.e_tpl.text().strip() or "{name}_{map}.{udim}"
-        for k, v in (("template", tpl), ("format", self.cb_fmt.currentText())):
-            self.qs.setValue(k, v)
+        tpl = self.template()
+        self.qs.setValue("format", self.cb_fmt.currentText())
+        self.qs.setValue("ver_on", self.c_ver.isChecked())
+        self.qs.setValue("ver_num", self.sp_ver.value())
+        sel = self.export_tiles()
         for m, c in self.c_exp.items():
             self.qs.setValue(f"exp_{m}", c.isChecked())
+        self.qs.setValue("exp_packed", self.c_pack.isChecked())
+        pack = self.pack()
+        for ch, v in zip("RGB", pack):
+            self.qs.setValue(f"pack_{ch}", v)
 
-        jobs = [(t, m, os.path.join(outdir, build_output_name(tpl, t.name, m, t.udim, ext)))
-                for t in self.tiles for m in maps]
+        names = {id(t): self.out_name(t) for t in sel}
+        jobs = [(t, m, os.path.join(outdir, build_output_name(tpl, names[id(t)], m, t.udim, ext)))
+                for t in sel for m in maps]
         src = {os.path.normcase(os.path.abspath(t.path)) for t in self.tiles}
         if any(os.path.normcase(os.path.abspath(p)) in src for _, _, p in jobs):
             QtWidgets.QMessageBox.critical(self, APP_NAME, "The output name would overwrite the input files.")
@@ -1055,7 +1198,7 @@ class MainWindow(QtWidgets.QMainWindow):
         os.makedirs(outdir, exist_ok=True)
 
         s, lo, hi = self.settings(), self.lo, self.hi
-        tiles = list(self.tiles)
+        tiles = sel
 
         def job(progress):
             R = max(hi - lo, 1e-8)
@@ -1065,9 +1208,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 try:
                     d = raw_detail(read_height(t.path), s, 1.0)
                     d *= s.intensity / R
-                    out = maps_from_detail(d, s, maps)
+                    need = set(m for m in maps if m != "packed") | (set(pack) if "packed" in maps else set())
+                    out = maps_from_detail(d, s, need)
+                    if "packed" in maps:
+                        out["packed"] = pack_rgb(out, pack, d.shape)
                     for m in maps:
-                        name = build_output_name(tpl, t.name, m, t.udim, ext)
+                        name = build_output_name(tpl, names[id(t)], m, t.udim, ext)
                         write_map(os.path.join(outdir, name), out[m], kind)
                         written += 1
                 except Exception as e:
@@ -1208,6 +1354,8 @@ def apply_theme(app):
     QWidget#Section QLabel#SectionTitle {{ color: {T['accent']}; }}
     QWidget#Section QLabel#Info {{ color: {T['text']}; }}
     QWidget#Section QLabel#Hint {{ color: {T['muted']}; font-size: 11px; }}
+    QWidget#Section QLabel#ExportSummary {{ color: {T['text']}; font-size: 14px; padding: 8px 10px;
+        background: {T['field']}; border: 1px solid {T['border']}; border-radius: 6px; }}
 
     QPushButton {{ background: transparent; color: {T['text']}; border: 1px solid {T['border_hi']};
         border-radius: 17px; padding: 7px 18px; min-height: 20px; }}
