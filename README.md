@@ -8,7 +8,7 @@
 
 Curvex is a small standalone tool that turns a displacement / height map into **cavity**, **convexity** and **curvature** masks, with a real-time preview and batch export of whole UDIM sets. The maps are meant to be used as **masks in texturing and lookdev**: to drive colour, roughness and breakup in Mari, Substance Painter, Houdini or your shader.
 
-I built it because the only thing I was opening Substance Designer for was extracting cavity maps from my creature displacements. Curvex does just that, quickly.
+I built it because extracting cavity maps was a small but recurring step in my creature texturing workflow, and I wanted a dedicated, fast tool for it.
 
 > **Made with AI.** Curvex was developed together with [Claude](https://claude.ai), Anthropic's AI assistant. I defined what the tool should do, the workflow, the interface and the logo, and tested it on my own assets; the code was written with Claude.
 
