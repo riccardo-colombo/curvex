@@ -292,9 +292,9 @@ def auto_intensity(h, s, lo, hi):
     step = 4 if max(h.shape) > 4096 else 2
     d = np.abs(raw_detail(h, s, 1.0)[::step, ::step])
     peak = float(d.max())
-    if peak <= 1e-12:
+    if peak <= R * 1e-4:  # flat / empty tile: nothing to measure, keep the current value
         return s.intensity, 0.0
-    active = d[d > peak * 1e-3]
+    active = d[d > max(peak * 1e-3, R * 1e-5)]
     frac = active.size / d.size
     if active.size < 100:
         return s.intensity, frac
@@ -884,6 +884,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def done(r):
             v, frac = r
+            if frac == 0.0:
+                self.b_undo_int.setEnabled(False)
+                self.status.showMessage(f"Tile {self.tiles[idx].label} is flat: intensity unchanged. "
+                                        "Pick a tile with detail and press Auto.")
+                return
             self.s_int.setValue(v)
             self.b_undo_int.setEnabled(True)
             self.status.showMessage(f"Intensity {v:.3g} from tile {self.tiles[idx].label} "

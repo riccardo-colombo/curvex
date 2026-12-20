@@ -14,6 +14,9 @@ I built it because the only thing I was opening Substance Designer for was extra
 
 ![Curvex screenshot](assets/screenshot.png)
 
+![Displacement, cavity, convexity and curvature](assets/comparison.jpg)
+<sub>Dragon skin displacement (4K UDIM) and the three maps Curvex extracts from it, default settings + Auto intensity.</sub>
+
 ## Features
 
 - **Displacement in, masks out**: EXR (16/32-bit float), TIFF and PNG (8/16-bit).
