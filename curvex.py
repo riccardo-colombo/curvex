@@ -903,6 +903,12 @@ class MainWindow(QtWidgets.QMainWindow):
         lab_res.setVisible(False)
         self.cb_res.setToolTip("Preview resolution of the single tile view. Full refines after you stop dragging.")
         tb.addWidget(self.cb_res)
+        # preview resolution only matters for the single tile view
+        sp = self.cb_res.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self.cb_res.setSizePolicy(sp)
+        self.cb_res.setVisible(False)
+        self.b_single.toggled.connect(self.cb_res.setVisible)
 
         # --- export
         g, gl = make_section("Export", form=True)
