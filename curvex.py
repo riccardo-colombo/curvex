@@ -492,6 +492,7 @@ class VersionSpin(QtWidgets.QSpinBox):
 
 class ImageView(QtWidgets.QWidget):
     tileActivated = QtCore.Signal(int)
+    backToGrid = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
@@ -506,6 +507,8 @@ class ImageView(QtWidgets.QWidget):
         self.setMinimumSize(400, 300)
         self.hint = "Drop a displacement map (or a folder of UDIMs) here, or use Open…"
         self.overlay = None
+        self.shortcuts = []   # [(keys, action)] drawn as a hint bar at the bottom
+        self._fit_zoom = None
 
     def place_overlay(self):
         if self.overlay is not None:
@@ -525,7 +528,10 @@ class ImageView(QtWidgets.QWidget):
         if refit or old is None:
             self.fit()
         elif old.width() != qimg.width():
-            self.zoom *= old.width() / qimg.width()
+            f = old.width() / qimg.width()
+            self.zoom *= f
+            if self._fit_zoom:
+                self._fit_zoom *= f
         self.update()
 
     def fit(self):
@@ -534,6 +540,7 @@ class ImageView(QtWidgets.QWidget):
         m = 16
         z = min((self.width() - 2 * m) / self.img.width(), (self.height() - 2 * m) / self.img.height())
         self.zoom = max(z, 1e-3)
+        self._fit_zoom = self.zoom
         self.off = QtCore.QPointF((self.width() - self.img.width() * self.zoom) / 2,
                                   (self.height() - self.img.height() * self.zoom) / 2)
         self.update()
@@ -558,6 +565,7 @@ class ImageView(QtWidgets.QWidget):
                                self.img.width() * self.zoom, self.img.height() * self.zoom)
         p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, self.zoom < 1.0)
         p.drawImage(target, self.img)
+        self._paint_shortcuts(p)
         if self.labels:
             f = QtGui.QFont(FONTS["body"], 10)
             f.setWeight(QtGui.QFont.Bold)
@@ -569,6 +577,46 @@ class ImageView(QtWidgets.QWidget):
                 p.drawText(pt + QtCore.QPointF(1, 1), text)
                 p.setPen(QtGui.QColor(THEME['accent']))
                 p.drawText(pt, text)
+
+    def _paint_shortcuts(self, p):
+        if not self.shortcuts:
+            return
+        p.save()
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        fk = QtGui.QFont(FONTS["body"], 9)
+        fk.setWeight(QtGui.QFont.Bold)
+        ft = QtGui.QFont(FONTS["body"], 9)
+        mk, mt = QtGui.QFontMetrics(fk), QtGui.QFontMetrics(ft)
+        items = []
+        for keys, action in self.shortcuts:
+            kw = [mk.horizontalAdvance(k) + 12 for k in keys]
+            items.append((keys, kw, action, sum(kw) + 4 * (len(keys) - 1) + 6 + mt.horizontalAdvance(action)))
+        gap = 22
+        total = sum(i[3] for i in items) + gap * (len(items) - 1) + 28
+        h = 30
+        x = (self.width() - total) / 2
+        y = self.height() - h - 12
+        p.setPen(QtGui.QPen(QtGui.QColor(THEME["border_hi"]), 1))
+        p.setBrush(QtGui.QColor(21, 21, 19, 215))
+        p.drawRoundedRect(QtCore.QRectF(x, y, total, h), 15, 15)
+        x += 14
+        for keys, kw, action, iw in items:
+            for k, w_ in zip(keys, kw):
+                r = QtCore.QRectF(x, y + 6, w_, h - 12)
+                p.setPen(QtGui.QPen(QtGui.QColor(THEME["border_hi"]), 1))
+                p.setBrush(QtGui.QColor(THEME["field"]))
+                p.drawRoundedRect(r, 4, 4)
+                p.setFont(fk)
+                p.setPen(QtGui.QColor(THEME["text"]))
+                p.drawText(r, Qt.AlignCenter, k)
+                x += w_ + 4
+            x += 2
+            p.setFont(ft)
+            p.setPen(QtGui.QColor(THEME["muted"]))
+            aw = mt.horizontalAdvance(action)
+            p.drawText(QtCore.QRectF(x, y, aw + 2, h), Qt.AlignVCenter | Qt.AlignLeft, action)
+            x += aw + gap
+        p.restore()
 
     def wheelEvent(self, e):
         if self.img is None:
@@ -594,7 +642,10 @@ class ImageView(QtWidgets.QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if not self.rects:
-            self.fit()
+            if self.img is not None and self._fit_zoom and abs(self.zoom / self._fit_zoom - 1.0) < 0.02:
+                self.backToGrid.emit()
+            else:
+                self.fit()
             return
         x = (e.position().x() - self.off.x()) / self.zoom
         y = (e.position().y() - self.off.y()) / self.zoom
@@ -606,6 +657,8 @@ class ImageView(QtWidgets.QWidget):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_F:
             self.fit()
+        elif e.key() == Qt.Key_Escape and not self.rects:
+            self.backToGrid.emit()
         else:
             super().keyPressEvent(e)
 
@@ -655,6 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.view = ImageView()
         self.view.tileActivated.connect(self.open_tile)
+        self.view.backToGrid.connect(lambda: self.b_grid.setChecked(True))
 
         panel = QtWidgets.QWidget()
         pl = QtWidgets.QVBoxLayout(panel)
@@ -761,8 +815,8 @@ class MainWindow(QtWidgets.QMainWindow):
             tb.addWidget(b)
         self.b_grid.setChecked(True)
         tb.addSpacing(6)
-        self.b_prev = QtWidgets.QPushButton("◀")
-        self.b_next = QtWidgets.QPushButton("▶")
+        self.b_prev = QtWidgets.QPushButton("◀  A")
+        self.b_next = QtWidgets.QPushButton("D  ▶")
         for b, tip in ((self.b_prev, "Previous tile (A)"), (self.b_next, "Next tile (D)")):
             b.setObjectName("Nav")
             b.setToolTip(tip)
@@ -1326,7 +1380,18 @@ class MainWindow(QtWidgets.QMainWindow):
         return dict(img=np.ascontiguousarray(img), rects=rects, labels=labels,
                     info=f"{job['mode']} · {chan} · {res_txt} · {ms:.0f} ms")
 
+    def _update_shortcut_hints(self):
+        if not self.tiles:
+            self.view.shortcuts = []
+        elif self.b_single.isChecked():
+            self.view.shortcuts = [(("A", "D"), "prev / next tile"), (("2×click",), "back to grid"),
+                                   (("F",), "fit"), (("Wheel",), "zoom")]
+        else:
+            self.view.shortcuts = [(("2×click",), "open a tile"), (("F",), "fit"), (("Wheel",), "zoom")]
+        self.view.update()
+
     def _preview_done(self, r):
+        self._update_shortcut_hints()
         img = r["img"]
         h, w = img.shape[:2]
         if img.ndim == 3:

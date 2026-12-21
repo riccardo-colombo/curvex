@@ -96,7 +96,7 @@ The first launch creates a local Python environment (`.venv`) and installs the d
 3. Tune the radii and weights, press **Auto** for a starting intensity, then refine with Threshold and Gamma.
 4. Choose the maps (separate and/or packed RGB), format, output folder, base name, optional version and which tiles, then **Export**.
 
-Viewer: mouse wheel to zoom, drag to pan, `F` to fit, double-click a UDIM to open it, `A` / `D` (or ← / →) to step through tiles in single-tile view.
+Viewer: mouse wheel to zoom, drag to pan, `F` to fit. Double-click a UDIM to open it; in single-tile view, `A` / `D` (or ← / →) step through the tiles and a double-click (or `Esc`) goes back to the grid. A hint bar at the bottom of the viewport shows the shortcuts.
 
 ## How it works
 
