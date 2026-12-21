@@ -21,7 +21,7 @@ import time
 import threading
 import json
 import traceback
-from dataclasses import dataclass, replace, asdict, fields
+from dataclasses import dataclass, asdict, fields
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
@@ -58,7 +58,9 @@ def read_height(path):
     out = None
     if oiio is not None:
         try:
-            buf = oiio.ImageBuf(path)
+            cfg = oiio.ImageSpec()
+            cfg.attribute("oiio:UnassociatedAlpha", 1)  # never multiply the height by the alpha
+            buf = oiio.ImageBuf(path, 0, 0, cfg)
             if not buf.has_error:
                 px = buf.get_pixels(oiio.FLOAT)
                 if px is not None and np.size(px):
@@ -191,7 +193,8 @@ def gather_set(paths):
         def score(k):
             name = k[1].lower()
             pref = any(w in name for w in ("disp", "height", "bump"))
-            return (len(groups[k]), pref)
+            exported = re.search(r"_(cavity|convexity|curvature|packed)(?=[._]|$)", name) is not None
+            return (not exported, len(groups[k]), pref)
         best = max(groups, key=score)
         name = clean_name(best[1].replace("<UDIM>", ""))
         entries = [(u, name, groups[best][u]) for u in sorted(groups[best])]
@@ -211,6 +214,8 @@ class Tile:
     h: int
     grid: np.ndarray
     mid: np.ndarray
+    vmin: float = 0.0
+    vmax: float = 1.0
 
     @property
     def label(self):
@@ -280,12 +285,6 @@ def maps_from_detail(d, s, which):
 
 
 PACK_CHOICES = ("cavity", "convexity", "curvature", "black")
-
-
-def pack_rgb(maps, pack, shape):
-    """Stack three maps into one RGB array. pack = (r, g, b) map names; 'black' = empty channel."""
-    chans = [maps[c] if c in maps else np.zeros(shape, np.float32) for c in pack]
-    return np.dstack(chans).astype(np.float32)
 
 
 def packed_from_height(h, live, scale, lo, hi, pack, slots=(None, None, None)):
@@ -383,7 +382,7 @@ class Worker(QtCore.QRunnable):
 
 def load_tiles(entries, progress):
     tiles, los, his = [], [], []
-    first_full = None
+    first_full, first_path, first_flat = None, None, True
     n = len(entries)
     for i, (udim, name, path) in enumerate(entries):
         progress(i, n, f"Loading {os.path.basename(path)}")
@@ -397,11 +396,19 @@ def load_tiles(entries, progress):
             pos = ((udim - 1001) % 10, (udim - 1001) // 10)
         else:
             pos = (i % 10, i // 10)
-        tiles.append(Tile(udim, name, path, pos, w, h, downsize(full, GRID_SIZE), downsize(full, MID_SIZE)))
-        if i == 0:
-            first_full = full
+        vmin, vmax = float(full.min()), float(full.max())
+        tiles.append(Tile(udim, name, path, pos, w, h, downsize(full, GRID_SIZE), downsize(full, MID_SIZE), vmin, vmax))
+        # Auto level needs a tile with some detail: skip flat ones
+        if first_full is None or (first_flat and vmax - vmin > 1e-6):
+            first_full, first_path, first_flat = full, path, vmax - vmin <= 1e-6
     progress(n, n, "")
-    return tiles, min(los), max(his), first_full
+    return tiles, min(los), max(his), first_full, first_path
+
+
+def guess_midpoint(tiles):
+    """0.5 or 0, whichever is closer to the typical height of the set."""
+    med = float(np.median([np.median(t.grid) for t in tiles]))
+    return 0.5 if abs(med - 0.5) < abs(med) else 0.0
 
 
 # ---------------------------------------------------------------- widgets
@@ -496,6 +503,8 @@ class VersionSpin(QtWidgets.QSpinBox):
 class ImageView(QtWidgets.QWidget):
     tileActivated = QtCore.Signal(int)
     backToGrid = QtCore.Signal()
+    hovered = QtCore.Signal(object)   # (rect index or -1, u, v) in 0..1, or None
+    sampled = QtCore.Signal(object)   # (rect index or -1, u0, v0, u1, v1), a point if u0 == u1; None clears
 
     def __init__(self):
         super().__init__()
@@ -505,6 +514,9 @@ class ImageView(QtWidgets.QWidget):
         self.rects = []
         self.labels = []
         self._drag = None
+        self._mouse = None
+        self._area = None    # (rect index, u, v) where a Ctrl+Shift drag started
+        self.marker = None   # pinned sample to draw: (rect index, u0, v0, u1, v1)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(400, 300)
@@ -545,6 +557,54 @@ class ImageView(QtWidgets.QWidget):
                 self._fit_zoom *= f
         self.update()
 
+    def hit(self, pos):
+        """What is under a widget position: (rect index, u, v), index -1 for a single tile, None outside."""
+        if self.img is None or pos is None:
+            return None
+        x = (pos.x() - self.off.x()) / self.zoom
+        y = (pos.y() - self.off.y()) / self.zoom
+        rects = self.rects or [(0, 0, self.img.width(), self.img.height())]
+        for i, (rx, ry, rw, rh) in enumerate(rects):
+            if rx <= x < rx + rw and ry <= y < ry + rh:
+                return (i if self.rects else -1), (x - rx) / rw, (y - ry) / rh
+        return None
+
+    def _area_to(self, pos):
+        """Sample from the start of the drag to pos, clamped to the tile where it started."""
+        i, u0, v0 = self._area
+        rx, ry, rw, rh = self.rects[i] if i >= 0 else (0, 0, self.img.width(), self.img.height())
+        u = min(max(((pos.x() - self.off.x()) / self.zoom - rx) / rw, 0.0), 1.0)
+        v = min(max(((pos.y() - self.off.y()) / self.zoom - ry) / rh, 0.0), 1.0)
+        return i, min(u0, u), min(v0, v), max(u0, u), max(v0, v)
+
+    def _paint_marker(self, p):
+        if self.marker is None:
+            return
+        i, u0, v0, u1, v1 = self.marker
+        if i >= len(self.rects):
+            return
+        rx, ry, rw, rh = self.rects[i] if i >= 0 else (0, 0, self.img.width(), self.img.height())
+        a = QtCore.QPointF(self.off.x() + (rx + u0 * rw) * self.zoom, self.off.y() + (ry + v0 * rh) * self.zoom)
+        b = QtCore.QPointF(self.off.x() + (rx + u1 * rw) * self.zoom, self.off.y() + (ry + v1 * rh) * self.zoom)
+        p.setBrush(Qt.NoBrush)
+        for col, wd in ((QtGui.QColor(0, 0, 0, 200), 3), (QtGui.QColor(THEME["accent"]), 1.5)):
+            p.setPen(QtGui.QPen(col, wd))
+            if (u0, v0) == (u1, v1):
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    d = QtCore.QPointF(dx, dy)
+                    p.drawLine(a + d * 4, a + d * 12)
+            else:
+                p.drawRect(QtCore.QRectF(a, b))
+
+    def emit_hover(self):
+        h = self.hit(self._mouse)
+        self.setCursor(Qt.CrossCursor if h else Qt.ArrowCursor)
+        self.hovered.emit(h)
+
+    def leaveEvent(self, e):
+        self._mouse = None
+        self.emit_hover()
+
     def fit(self):
         if self.img is None:
             return
@@ -577,6 +637,7 @@ class ImageView(QtWidgets.QWidget):
                                self.img.width() * self.zoom, self.img.height() * self.zoom)
         p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, self.zoom < 1.0)
         p.drawImage(target, self.img)
+        self._paint_marker(p)
         self._paint_shortcuts(p)
         if self.labels:
             f = QtGui.QFont(FONTS["body"], 10)
@@ -638,35 +699,52 @@ class ImageView(QtWidgets.QWidget):
         pos = e.position()
         self.off = pos - (pos - self.off) * f
         self.zoom *= f
+        self._mouse = pos
+        self.emit_hover()
         self.update()
 
     def mousePressEvent(self, e):
-        if e.button() in (Qt.LeftButton, Qt.MiddleButton):
+        ctrl, shift = e.modifiers() & Qt.ControlModifier, e.modifiers() & Qt.ShiftModifier
+        if ctrl and e.button() == Qt.RightButton:
+            self.sampled.emit(None)
+        elif ctrl and e.button() == Qt.LeftButton:
+            h = self.hit(e.position())
+            if h and shift:
+                self._area = h
+            elif h:
+                self.sampled.emit(h + h[1:])
+        elif e.button() in (Qt.LeftButton, Qt.MiddleButton):
             self._drag = e.position()
 
     def mouseMoveEvent(self, e):
+        if self._area is not None:
+            self.sampled.emit(self._area_to(e.position()))
+            return
         if self._drag is not None:
             self._auto_fit = False
             self.off += e.position() - self._drag
             self._drag = e.position()
             self.update()
+        self._mouse = e.position()
+        self.emit_hover()
 
     def mouseReleaseEvent(self, e):
         self._drag = None
+        self._area = None
 
     def mouseDoubleClickEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier:
+            self.mousePressEvent(e)  # quick Ctrl+clicks are samples, not a double-click
+            return
         if not self.rects:
             if self.img is not None and self._fit_zoom and abs(self.zoom / self._fit_zoom - 1.0) < 0.02:
                 self.backToGrid.emit()
             else:
                 self.fit()
             return
-        x = (e.position().x() - self.off.x()) / self.zoom
-        y = (e.position().y() - self.off.y()) / self.zoom
-        for i, (rx, ry, rw, rh) in enumerate(self.rects):
-            if rx <= x < rx + rw and ry <= y < ry + rh:
-                self.tileActivated.emit(i)
-                return
+        h = self.hit(e.position())
+        if h:
+            self.tileActivated.emit(h[0])
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_F:
@@ -675,6 +753,59 @@ class ImageView(QtWidgets.QWidget):
             self.backToGrid.emit()
         else:
             super().keyPressEvent(e)
+
+
+class PixelBar(QtWidgets.QWidget):
+    """Strip under the viewport with the values of the pixel under the cursor."""
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(34)
+        self.swatch = None
+        self.pinned = False
+        self.items = []   # [(label, value, slot width, colour or None)]
+
+    def set_items(self, items, swatch=None, pinned=False):
+        self.items, self.swatch, self.pinned = items, swatch, pinned
+        self.update()
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.fillRect(self.rect(), QtGui.QColor(THEME["bg"]))
+        p.fillRect(0, 0, self.width(), 1, QtGui.QColor(THEME["border"]))
+        fl, fv = QtGui.QFont(FONTS["body"], 9), QtGui.QFont(FONTS["body"], 10)
+        fv.setWeight(QtGui.QFont.DemiBold)
+        ml = QtGui.QFontMetrics(fl)
+        h, x = self.height(), 14
+        if not self.items:
+            p.setFont(fl)
+            p.setPen(QtGui.QColor(THEME["muted"]))
+            p.drawText(self.rect().adjusted(14, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                       "Hover to read a pixel  ·  Ctrl+click to pin it  ·  Ctrl+Shift+drag to measure an area")
+            return
+        p.setPen(QtGui.QPen(QtGui.QColor(THEME["accent" if self.pinned else "border_hi"]), 2 if self.pinned else 1))
+        p.setBrush(self.swatch or QtGui.QColor(0, 0, 0))
+        p.drawRoundedRect(QtCore.QRectF(x, h / 2 - 8, 16, 16), 4, 4)
+        x += 28
+        items = list(self.items)
+        for drop in (("size", "x", "y"), ("from mid",), ("min", "max")):  # not enough room: keep the values that matter most
+            if x + sum(ml.horizontalAdvance(i[0]) + 6 + i[2] for i in items) <= self.width():
+                break
+            items = [i for i in items if not (i[0] in drop or i[0].startswith("from mid") and "from mid" in drop)]
+        for label, value, width, col in items:  # fixed slots, so numbers don't jump around
+            p.setFont(fl)
+            p.setPen(QtGui.QColor(col or THEME["muted"]))
+            lw = ml.horizontalAdvance(label)
+            p.drawText(QtCore.QRectF(x, 0, lw + 2, h), Qt.AlignVCenter | Qt.AlignLeft, label)
+            p.setFont(fv)
+            p.setPen(QtGui.QColor(THEME["text"]))
+            p.drawText(QtCore.QRectF(x + lw + 6, 0, width, h), Qt.AlignVCenter | Qt.AlignLeft, value)
+            x += lw + 6 + width
+        note = "Ctrl+right-click to clear"
+        if self.pinned and x + ml.horizontalAdvance(note) + 14 <= self.width():
+            p.setFont(fl)
+            p.setPen(QtGui.QColor(THEME["muted"]))
+            p.drawText(self.rect().adjusted(0, 0, -14, 0), Qt.AlignVCenter | Qt.AlignRight, note)
 
 
 # --------------------------------------------------------------- main window
@@ -709,7 +840,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._workers = set()
 
         self.tiles = []
-        self.lo, self.hi = 0.0, 1.0
+        self.lo, self.hi, self.mid = 0.0, 1.0, 0.5
         self.set_name = ""
         self.src_dir = ""
         self._full_lock = threading.Lock()
@@ -1065,13 +1196,20 @@ class MainWindow(QtWidgets.QMainWindow):
         vb.setSpacing(0)
         vb.addWidget(self.toolbar)
         vb.addWidget(self.view, 1)
+        self.pixbar = PixelBar()
+        vb.addWidget(self.pixbar)
+        self._hover, self._shown, self._warming = None, None, set()
+        self._pin = None   # (tile path, u0, v0, u1, v1)
+        self.view.hovered.connect(self._on_hover)
+        self.view.sampled.connect(self._on_sample)
         split.addWidget(view_box)
         split.setStretchFactor(1, 1)
         split.setSizes([560, 1040])
         self.setCentralWidget(split)
         self.status = self.statusBar()
         self.status.setSizeGripEnabled(False)
-        self.status.showMessage("Wheel = zoom · drag = pan · F = fit · double-click a UDIM to open it")
+        self.l_render = QtWidgets.QLabel("")  # preview info on the right, so it never hides the messages
+        self.status.addPermanentWidget(self.l_render)
 
         self.b_prev.clicked.connect(lambda: self.step_tile(-1))
         self.b_next.clicked.connect(lambda: self.step_tile(1))
@@ -1136,14 +1274,102 @@ class MainWindow(QtWidgets.QMainWindow):
             w.signals.progress.connect(progress)
         self.pool.start(w)
 
-    def get_full(self, idx):
+    def get_full(self, tile):
+        """Full-resolution height of a tile (the last one is cached, keyed by file)."""
         with self._full_lock:
-            if self._full_cache and self._full_cache[0] == idx:
+            if self._full_cache and self._full_cache[0] == tile.path:
                 return self._full_cache[1]
-        arr = read_height(self.tiles[idx].path)
+        arr = read_height(tile.path)
         with self._full_lock:
-            self._full_cache = (idx, arr)
+            self._full_cache = (tile.path, arr)
         return arr
+
+    # ------------------------------------------------------- pixel readout
+    def _on_sample(self, smp):
+        r = self._shown
+        if smp is None or r is None:
+            self._pin = None
+        else:
+            self._pin = (r["tiles"][max(smp[0], 0)].path,) + tuple(smp[1:])
+        self._refresh_readout()
+
+    def _on_hover(self, hit):
+        self._hover = hit
+        self._refresh_readout()
+
+    def _refresh_readout(self):
+        """Pinned sample if its tile is on screen, otherwise the pixel under the cursor."""
+        r, smp, pinned = self._shown, None, False
+        if r is not None and self._pin is not None:
+            for k, t in enumerate(r["tiles"]):
+                if t.path == self._pin[0]:
+                    smp, pinned = (k if r["rects"] else -1,) + self._pin[1:], True
+        if self.view.marker != smp:
+            self.view.marker = smp
+            self.view.update()
+        if smp is None and r is not None and self._hover is not None:
+            smp = self._hover + self._hover[1:]
+        if smp is None:
+            self.pixbar.set_items([])
+            return
+        i, u0, v0, u1, v1 = smp
+        t = r["tiles"][max(i, 0)]
+        area = (u0, v0) != (u1, v1)
+
+        def cut(a):  # the sampled pixels of any resolution of this tile
+            h, w = a.shape[:2]
+            x0, y0 = min(int(u0 * w), w - 1), min(int(v0 * h), h - 1)
+            x1, y1 = (max(x0 + 1, math.ceil(u1 * w)), max(y0 + 1, math.ceil(v1 * h))) if area else (x0 + 1, y0 + 1)
+            return a[y0:y1, x0:x1], x0, y0
+
+        # source height: exact when the full-resolution tile is in memory
+        cached = self._full_cache
+        full = cached[1] if cached and cached[0] == t.path else None
+        src = full if full is not None and full.shape == (t.h, t.w) else t.mid
+        exact = src.shape == (t.h, t.w)
+        if i < 0 and not exact:
+            self._warm_full(t)
+        hv = cut(src)[0]
+        height, e = float(hv.mean(dtype=np.float64)), "" if exact else "≈ "
+        # displayed map, sampled from the preview itself
+        a = r["vals"][max(i, 0)]
+        mv = cut(a)[0].astype(np.float32)
+        px = np.atleast_1d(mv.reshape(-1, *mv.shape[2:]).mean(axis=0))
+        q = "" if a.shape[:2] == (t.h, t.w) else "≈ "
+        c = [int(round(255 * min(max(float(k), 0.0), 1.0))) for k in px]
+        items = [(t.label, "", 10, THEME["accent"])]
+        if area:
+            items += [("size", f"{max(1, round((u1 - u0) * t.w))}×{max(1, round((v1 - v0) * t.h))}", 84, None),
+                      ("Source avg", f"{e}{height:.5f}", 74, None),
+                      ("min", f"{float(hv.min()):.5f}", 64, None), ("max", f"{float(hv.max()):.5f}", 64, None)]
+        else:
+            x, y = min(int(u0 * t.w), t.w - 1), min(int(v0 * t.h), t.h - 1)
+            # y counts from the bottom, like Nuke and UVs
+            items += [("x", str(x), 42, None), ("y", str(t.h - 1 - y), 42, None),
+                      ("Source value", f"{e}{height:.5f}", 74, None)]
+        items.append((f"from mid {self.mid:g}", f"{height - self.mid:+.5f}", 74, None))
+        if area:
+            pass  # a mask average mixes cavities and flat areas: it says nothing useful
+        elif r["chan"] == "packed rgb":
+            cols = (("R", "#d86a5a"), ("G", "#7fb07a"), ("B", "#6f9fd8"))
+            cols = cols if px.size == 3 else (cols[r["iso"] - 1],)
+            items += [(n, q + f"{float(k):.3f}", 52, col) for (n, col), k in zip(cols, px)]
+        elif r["chan"] != "source":
+            items.append((r["chan"].capitalize(), q + f"{float(px[0]):.3f}", 60, None))
+        self.pixbar.set_items(items, QtGui.QColor(*(c if len(c) == 3 else c * 3)), pinned)
+
+    def _warm_full(self, t):
+        """Read the full-resolution tile in the background, then refresh the readout with exact values."""
+        if t.path in self._warming:
+            return
+        self._warming.add(t.path)
+
+        def end(*_):
+            self._warming.discard(t.path)
+            self._on_hover(self.view.hit(self.view._mouse))
+
+        self.run(lambda progress: self.get_full(t) is not None, done=end,
+                 error=lambda _m: None)  # leave the path in the set: don't retry a broken file
 
     def current_index(self):
         return max(0, self.cb_tile.currentIndex())
@@ -1171,6 +1397,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.load(paths)
 
     def load(self, paths):
+        if self.load_bar.isVisible():
+            self.status.showMessage("Still loading the previous set…")
+            return
         name, entries = gather_set(paths)
         if not entries:
             QtWidgets.QMessageBox.warning(self, APP_NAME, "No EXR / TIFF / PNG found.")
@@ -1196,15 +1425,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run(load_tiles, entries, done=self._loaded, error=err, progress=prog)
 
     def _loaded(self, res):
-        tiles, lo, hi, first_full = res
+        tiles, lo, hi, first_full, first_path = res
         self.tiles, self.lo, self.hi = tiles, lo, hi
+        self.mid = guess_midpoint(tiles)
+        self._warming.clear()
+        self._pin = None
+        self._prev_intensity = None
+        self.b_undo_int.setEnabled(False)
         with self._full_lock:
-            self._full_cache = (0, first_full)
+            self._full_cache = (first_path, first_full)
         self.load_bar.setVisible(False)
+        self.status.showMessage(f"{len(tiles)} tile(s) loaded")
         self._fill_sizes()
         sizes = sorted({f"{t.w}×{t.h}" for t in tiles})
         self.info.setText(f"<b>{self.set_name}</b><br>{len(tiles)} tile(s) · {', '.join(sizes)}"
-                          f"<br>height range {lo:.4g} … {hi:.4g}")
+                          f"<br>source min {min(t.vmin for t in tiles):.4f} · max {max(t.vmax for t in tiles):.4f}"
+                          f" · mid {self.mid:g}")
         self.e_base.setText(self.set_name if all(t.udim is not None for t in tiles) or len(tiles) == 1 else "")
         self.cb_tile.blockSignals(True)
         self.cb_tile.clear()
@@ -1220,24 +1456,24 @@ class MainWindow(QtWidgets.QMainWindow):
     def auto_level(self):
         if not self.tiles:
             return
-        idx = self.current_index()
-        s = self.settings()
-        self._prev_intensity = self.s_int.value()
+        t = self.tiles[self.current_index()]
+        s, lo, hi = self.settings(), self.lo, self.hi
+        before = self.s_int.value()
         self.status.showMessage("Auto level…")
 
         def job(progress):
-            return auto_intensity(self.get_full(idx), s, self.lo, self.hi)
+            return auto_intensity(self.get_full(t), s, lo, hi)
 
         def done(r):
             v, frac = r
             if frac == 0.0:
-                self.b_undo_int.setEnabled(False)
-                self.status.showMessage(f"Tile {self.tiles[idx].label} is flat: intensity unchanged. "
+                self.status.showMessage(f"Tile {t.label} is flat: intensity unchanged. "
                                         "Pick a tile with detail and press Auto.")
                 return
+            self._prev_intensity = before
             self.s_int.setValue(v)
             self.b_undo_int.setEnabled(True)
-            self.status.showMessage(f"Intensity {v:.3g} from tile {self.tiles[idx].label} "
+            self.status.showMessage(f"Intensity {v:.3g} from tile {t.label} "
                                     f"({frac * 100:.0f}% of the pixels have detail)")
 
         self.run(job, done=done)
@@ -1317,6 +1553,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self._screen_hooked = True
             self.windowHandle().screenChanged.connect(lambda *_: (self._remeasure_toolbar()))
 
+    def closeEvent(self, e):
+        if self._exporting and QtWidgets.QMessageBox.question(
+                self, APP_NAME, "An export is still running. Quit anyway?") != QtWidgets.QMessageBox.Yes:
+            e.ignore()
+            return
+        super().closeEvent(e)
+
     def _remeasure_toolbar(self):
         self._bar_need = None
         QtCore.QTimer.singleShot(0, self._fit_toolbar)
@@ -1359,7 +1602,9 @@ class MainWindow(QtWidgets.QMainWindow):
         res = self.cb_res.currentText()
         if level == "fast":
             res = "2K" if res == "Full" else res
-        job = dict(mode=mode, idx=self.current_index(), res=res, s=self.settings(),
+        tiles = [self.tiles[self.current_index()]] if mode == "single" else list(self.tiles)
+        refit, self._refit_pending = self._refit_pending, False
+        job = dict(mode=mode, tiles=tiles, lo=self.lo, hi=self.hi, refit=refit, res=res, s=self.settings(),
                    chan=self.cb_chan.currentText().lower(), pack=self.pack(), slots=list(self.slots),
                    iso=self.iso_group.checkedId())
         self.run(self._render, job, done=self._preview_done, error=self._preview_error)
@@ -1372,40 +1617,45 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _render(self, job, progress):
         t0 = time.perf_counter()
-        s, chan = job["s"], job["chan"]
+        s, chan, tiles, lo, hi = job["s"], job["chan"], job["tiles"], job["lo"], job["hi"]
         if job["mode"] == "single":
-            t = self.tiles[job["idx"]]
+            t = tiles[0]
             if job["res"] == "Full":
-                h = self.get_full(job["idx"])
+                h = self.get_full(t)
             elif job["res"] == "1K":
                 h = downsize(t.mid, 1024)
             else:
                 h = t.mid
-            img = to_u8(self._iso(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"], job["slots"]), job))
+            a = self._iso(compute_channel(h, s, h.shape[1] / t.w, lo, hi, chan, job["pack"], job["slots"]), job)
+            img = to_u8(a)
+            vals = [a.astype(np.float16)]  # kept for the pixel readout
             rects, labels = [], []
             res_txt = f"{h.shape[1]}×{h.shape[0]}"
         else:
-            cell = max(max(t.grid.shape) for t in self.tiles)
-            us = [t.pos[0] for t in self.tiles]
-            vs = [t.pos[1] for t in self.tiles]
+            cell = max(max(t.grid.shape) for t in tiles)
+            us = [t.pos[0] for t in tiles]
+            vs = [t.pos[1] for t in tiles]
             umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
             gap = 6
             cols, rows = umax - umin + 1, vmax - vmin + 1
             shape = (rows * cell + (rows + 1) * gap, cols * cell + (cols + 1) * gap)
             img = np.full(shape + ((3,) if chan == "packed rgb" and job.get("iso", 0) == 0 else ()), 14, np.uint8)
-            rects, labels = [], []
-            for t in self.tiles:
+            rects, labels, vals = [], [], []
+            for t in tiles:
                 h = t.grid
-                tile = to_u8(self._iso(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"], job["slots"]), job))
+                a = self._iso(compute_channel(h, s, h.shape[1] / t.w, lo, hi, chan, job["pack"], job["slots"]), job)
+                tile = to_u8(a)
+                vals.append(a.astype(np.float16))
                 x = gap + (t.pos[0] - umin) * (cell + gap)
                 y = gap + (vmax - t.pos[1]) * (cell + gap)
                 th, tw = tile.shape[:2]
                 img[y:y + th, x:x + tw] = tile
                 rects.append((x, y, tw, th))
                 labels.append(t.label)
-            res_txt = f"{len(self.tiles)} tiles"
+            res_txt = f"{len(tiles)} tiles"
         ms = (time.perf_counter() - t0) * 1000
-        return dict(img=np.ascontiguousarray(img), rects=rects, labels=labels,
+        return dict(img=np.ascontiguousarray(img), rects=rects, labels=labels, tiles=tiles, vals=vals,
+                    chan=chan, iso=job["iso"], refit=job["refit"],
                     info=f"{job['mode']} · {chan} · {res_txt} · {ms:.0f} ms")
 
     def _update_shortcut_hints(self):
@@ -1426,9 +1676,10 @@ class MainWindow(QtWidgets.QMainWindow):
             q = QtGui.QImage(img.data, w, h, w * 3, QtGui.QImage.Format_RGB888).copy()
         else:
             q = QtGui.QImage(img.data, w, h, w, QtGui.QImage.Format_Grayscale8).copy()
-        self.view.set_image(q, r["rects"], r["labels"], refit=self._refit_pending)
-        self._refit_pending = False
-        self.status.showMessage(r["info"])
+        self.view.set_image(q, r["rects"], r["labels"], refit=r["refit"])
+        self._shown = r
+        self.view.emit_hover()
+        self.l_render.setText(r["info"])
         self._preview_busy = False
         if self._queued:
             lvl, self._queued = self._queued, None
@@ -1604,7 +1855,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, APP_NAME, f"{len(existing)} file(s) already exist in the output folder. Overwrite?")
             if r != QtWidgets.QMessageBox.Yes:
                 return
-        os.makedirs(outdir, exist_ok=True)
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, f"Cannot create the output folder:\n{outdir}\n\n{e}")
+            return
 
         s, lo, hi = self.settings(), self.lo, self.hi
         tiles = sel
@@ -1828,6 +2083,7 @@ def apply_theme(app):
 
     QStatusBar {{ background: {T['bg']}; color: {T['muted']}; border-top: 1px solid {T['border']};
         font-size: 11px; }}
+    QStatusBar QLabel {{ color: {T['muted']}; font-size: 11px; padding-right: 10px; }}
     QToolTip {{ background: {T['field']}; color: {T['text']}; border: 1px solid {T['border_hi']};
         padding: 4px 6px; }}
     QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}

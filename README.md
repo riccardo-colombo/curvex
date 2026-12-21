@@ -33,6 +33,7 @@ For creatures in particular, the masks follow the sculpted detail exactly, so co
 - **Displacement in, masks out**: EXR (16/32-bit float), TIFF and PNG (8/16-bit).
 - **UDIM aware**: open one tile and the whole sequence is loaded. View every tile in its UV layout, or double-click a tile to inspect it on its own.
 - **Live preview** while dragging the sliders. In *Full* mode the single-tile view refines to full resolution when you stop.
+- **Pixel readout**: hover the image to read the source value (the height stored in the displacement), its distance from the midpoint and the map value, handy when setting up the displacement in ZBrush or your renderer. As in Nuke, `Ctrl`+click pins a pixel, `Ctrl`+`Shift`+drag measures an area (average, min and max source value), `Ctrl`+right-click clears. Values marked `≈` come from the preview.
 - **Two scales** (fine detail and broad forms), each with its own radius and weight.
 - **Levels**: intensity with *Auto* level, threshold, gamma, invert options.
 - **Packed RGB export**: put cavity, convexity and curvature in the R, G and B channels of a single file. Each channel is assignable (or left black) and can keep **all its own settings** (radius, weight, intensity, threshold, gamma): tune a map, press *Set* on R, G or B, and *Edit* loads them back into the sliders.

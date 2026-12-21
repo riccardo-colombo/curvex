@@ -7,7 +7,7 @@
 #endif
 #define MyAppName "Curvex"
 #define MyAppPublisher "Riccardo Colombo"
-#define MyAppURL "https://github.com/"
+#define MyAppURL "https://github.com/riccardo-colombo/curvex"
 #define MyAppExeName "Curvex.exe"
 
 [Setup]
