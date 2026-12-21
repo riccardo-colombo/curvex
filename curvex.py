@@ -371,11 +371,14 @@ class Worker(QtCore.QRunnable):
 
     def run(self):
         try:
-            res = self.fn(*self.args, progress=self.signals.progress.emit, **self.kwargs)
-        except Exception as e:
-            self.signals.error.emit(f"{e}\n\n{traceback.format_exc()}")
-        else:
-            self.signals.done.emit(res)
+            try:
+                res = self.fn(*self.args, progress=self.signals.progress.emit, **self.kwargs)
+            except Exception as e:
+                self.signals.error.emit(f"{e}\n\n{traceback.format_exc()}")
+            else:
+                self.signals.done.emit(res)
+        except RuntimeError:
+            pass  # the window was closed while this job was running
 
 
 def load_tiles(entries, progress):
@@ -509,6 +512,7 @@ class ImageView(QtWidgets.QWidget):
         self.overlay = None
         self.shortcuts = []   # [(keys, action)] drawn as a hint bar at the bottom
         self._fit_zoom = None
+        self._auto_fit = True  # stay fitted to the viewport until the user zooms or pans
 
     def place_overlay(self):
         if self.overlay is not None:
@@ -518,6 +522,13 @@ class ImageView(QtWidgets.QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self.img is not None:
+            if self._auto_fit:
+                self.fit()
+            else:  # keep what was in the centre of the view in the centre
+                d = QtCore.QPointF(e.size().width() - e.oldSize().width(), e.size().height() - e.oldSize().height())
+                if e.oldSize().width() > 0:
+                    self.off += d / 2
         self.place_overlay()
 
     def set_image(self, qimg, rects=None, labels=None, refit=False):
@@ -541,6 +552,7 @@ class ImageView(QtWidgets.QWidget):
         z = min((self.width() - 2 * m) / self.img.width(), (self.height() - 2 * m) / self.img.height())
         self.zoom = max(z, 1e-3)
         self._fit_zoom = self.zoom
+        self._auto_fit = True
         self.off = QtCore.QPointF((self.width() - self.img.width() * self.zoom) / 2,
                                   (self.height() - self.img.height() * self.zoom) / 2)
         self.update()
@@ -622,6 +634,7 @@ class ImageView(QtWidgets.QWidget):
         if self.img is None:
             return
         f = 1.0015 ** e.angleDelta().y()
+        self._auto_fit = False
         pos = e.position()
         self.off = pos - (pos - self.off) * f
         self.zoom *= f
@@ -633,6 +646,7 @@ class ImageView(QtWidgets.QWidget):
 
     def mouseMoveEvent(self, e):
         if self._drag is not None:
+            self._auto_fit = False
             self.off += e.position() - self._drag
             self._drag = e.position()
             self.update()
@@ -961,8 +975,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_slots()
         self.cb_fmt = QtWidgets.QComboBox()
         self.cb_fmt.addItems(list(EXPORT_FORMATS))
-        self.cb_fmt.setCurrentText(self.qs.value("format", "TIFF 16-bit"))
+        self.cb_fmt.setCurrentText(self.qs.value("format", "PNG 16-bit"))
+        self.cb_fmt.setToolTip("EXR keeps full float precision; PNG / TIFF 16-bit are much lighter and plenty for masks")
         gl.addRow("Format", self.cb_fmt)
+        self.cb_size = QtWidgets.QComboBox()
+        self.cb_size.setToolTip("Export the maps at the original resolution or downsized")
+        self.cb_size.addItem("Original", 0)
+        self.cb_size.currentIndexChanged.connect(self._update_example)
+        gl.addRow("Size", self.cb_size)
         out_row = QtWidgets.QHBoxLayout()
         self.e_out = QtWidgets.QLineEdit()
         self.e_out.setPlaceholderText("Same folder as the input")
@@ -1031,6 +1051,7 @@ class MainWindow(QtWidgets.QMainWindow):
             wdg.installEventFilter(self._bar_filter)
         split = QtWidgets.QSplitter()
         split.setHandleWidth(1)
+        split.setChildrenCollapsible(False)  # the side panel can be resized but never collapses
         split.addWidget(scroll)
         view_box = QtWidgets.QWidget()
         vb = QtWidgets.QVBoxLayout(view_box)
@@ -1174,6 +1195,7 @@ class MainWindow(QtWidgets.QMainWindow):
         with self._full_lock:
             self._full_cache = (0, first_full)
         self.load_bar.setVisible(False)
+        self._fill_sizes()
         sizes = sorted({f"{t.w}×{t.h}" for t in tiles})
         self.info.setText(f"<b>{self.set_name}</b><br>{len(tiles)} tile(s) · {', '.join(sizes)}"
                           f"<br>height range {lo:.4g} … {hi:.4g}")
@@ -1501,6 +1523,23 @@ class MainWindow(QtWidgets.QMainWindow):
             maps.append("packed")
         return maps
 
+    SIZES = ((8192, "8K"), (4096, "4K"), (2048, "2K"), (1024, "1K"), (512, "512"))
+
+    def _fill_sizes(self):
+        """Offer the original size plus every standard size smaller than the largest input tile."""
+        biggest = max(max(t.w, t.h) for t in self.tiles)
+        self.cb_size.blockSignals(True)
+        self.cb_size.clear()
+        self.cb_size.addItem(f"Original  ({biggest} px)", 0)
+        for px, name in self.SIZES:
+            if px < biggest:
+                self.cb_size.addItem(f"{name}  ({px} px)", px)
+        self.cb_size.setCurrentIndex(0)  # always start at the input resolution
+        self.cb_size.blockSignals(False)
+
+    def export_size(self):
+        return int(self.cb_size.currentData() or 0)
+
     def _update_example(self, *_):
         if not self.tiles:
             self.l_example.setText("")
@@ -1515,9 +1554,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         n = len(maps) * len(tiles)
         ex = build_output_name(self.template(), self.out_name(t), maps[0], t.udim, ext)
+        size = self.export_size()
+        px = min(size, max(t.w, t.h)) if size else max(t.w, t.h)
+        fmt = self.cb_fmt.currentText()
         self.l_example.setText(
             f"<span style='color:{THEME['accent']}; font-weight:700;'>{n} files</span>"
-            f"<span style='color:{THEME['muted']};'>  ·  {len(tiles)} tile(s) × {', '.join(maps)}</span><br>"
+            f"<span style='color:{THEME['muted']};'>  ·  {len(tiles)} tile(s) × {', '.join(maps)}  ·  {px} px  ·  {fmt}</span><br>"
             f"<span style='color:{THEME['text']};'>{ex}</span>")
 
     def export(self):
@@ -1534,6 +1576,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.qs.setValue("ver_on", self.c_ver.isChecked())
         self.qs.setValue("ver_num", self.sp_ver.value())
         sel = self.export_tiles()
+        target = self.export_size()
         for m, c in self.c_exp.items():
             self.qs.setValue(f"exp_{m}", c.isChecked())
         self.qs.setValue("exp_packed", self.c_pack.isChecked())
@@ -1574,6 +1617,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         out = maps_from_detail(d, s, single)
                     if "packed" in maps:
                         out["packed"] = packed_from_height(h, s, 1.0, lo, hi, pack, slots)
+                    if target and max(h.shape) > target:
+                        f = target / max(h.shape)
+                        size = (max(1, round(h.shape[1] * f)), max(1, round(h.shape[0] * f)))
+                        out = {k: cv2.resize(v, size, interpolation=cv2.INTER_AREA) for k, v in out.items()}
                     for m in maps:
                         name = build_output_name(tpl, names[id(t)], m, t.udim, ext)
                         write_map(os.path.join(outdir, name), out[m], kind)
