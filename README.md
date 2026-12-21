@@ -35,7 +35,8 @@ For creatures in particular, the masks follow the sculpted detail exactly, so co
 - **Live preview** while dragging the sliders. In *Full* mode the single-tile view refines to full resolution when you stop.
 - **Two scales** (fine detail and broad forms), each with its own radius and weight.
 - **Levels**: intensity with *Auto* level, threshold, gamma, invert options.
-- **Packed RGB export**: put cavity, convexity and curvature in the R, G and B channels of a single file (each channel is assignable, or left black).
+- **Packed RGB export**: put cavity, convexity and curvature in the R, G and B channels of a single file. Each channel is assignable (or left black) and can keep **its own settings**: tune a map, press *Set* on a channel, and it remembers radii, intensity and levels (*Edit* loads them back into the sliders).
+- **Viewport toolbar**: switch grid / single tile and channel right above the image; when viewing Packed RGB, isolate R, G or B from the panel in the corner.
 - **Batch export**: all tiles or just the current one, in EXR 32/16-bit, TIFF 16-bit or PNG 16/8-bit. Files are named `Name_map.1001` (e.g. `Dragon_cavity.1001.exr`), with an optional version (`Dragon_cavity_v002.1001.exr`); a summary shows how many files will be written.
 - Works with displacements centred on 0 or 0.5: the result is the same.
 
@@ -95,7 +96,7 @@ The first launch creates a local Python environment (`.venv`) and installs the d
 3. Tune the radii and weights, press **Auto** for a starting intensity, then refine with Threshold and Gamma.
 4. Choose the maps (separate and/or packed RGB), format, output folder, base name, optional version and which tiles, then **Export**.
 
-Viewer: mouse wheel to zoom, drag to pan, `F` to fit, double-click a UDIM to open it.
+Viewer: mouse wheel to zoom, drag to pan, `F` to fit, double-click a UDIM to open it, `A` / `D` (or ← / →) to step through tiles in single-tile view.
 
 ## How it works
 

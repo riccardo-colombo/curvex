@@ -19,8 +19,9 @@ import sys
 import math
 import time
 import threading
+import json
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, asdict, fields
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
@@ -287,14 +288,39 @@ def pack_rgb(maps, pack, shape):
     return np.dstack(chans).astype(np.float32)
 
 
-def compute_channel(h, s, scale, lo, hi, channel, pack=("cavity", "convexity", "curvature")):
+def packed_from_height(h, live, scale, lo, hi, pack, slots=(None, None, None)):
+    """RGB array where each channel uses its own saved settings (or the live ones)."""
+    R = max(hi - lo, 1e-8)
+    cache, chans = {}, []
+    for name, slot in zip(pack, slots):
+        if name not in MAP_NAMES:
+            chans.append(np.zeros(h.shape, np.float32))
+            continue
+        st = slot or live
+        key = tuple(sorted(asdict(st).items()))
+        if key not in cache:
+            cache[key] = raw_detail(h, st, scale) * (st.intensity / R)
+        chans.append(maps_from_detail(cache[key], st, (name,))[name])
+    return np.dstack(chans).astype(np.float32)
+
+
+def compute_channel(h, s, scale, lo, hi, channel, pack=("cavity", "convexity", "curvature"), slots=(None, None, None)):
     R = max(hi - lo, 1e-8)
     if channel == "source":
         return (h - lo) / R
-    d = raw_detail(h, s, scale) * (s.intensity / R)
     if channel == "packed rgb":
-        return pack_rgb(maps_from_detail(d, s, set(pack)), pack, h.shape)
+        return packed_from_height(h, s, scale, lo, hi, pack, slots)
+    d = raw_detail(h, s, scale) * (s.intensity / R)
     return maps_from_detail(d, s, (channel,))[channel]
+
+
+def settings_summary(st):
+    txt = f"r {st.fine_radius:.3g}/{st.broad_radius:.3g}  ×{st.intensity:.3g}"
+    if st.threshold > 0:
+        txt += f"  thr {st.threshold:.2g}"
+    if abs(st.gamma - 1) > 1e-3:
+        txt += f"  γ {st.gamma:.2g}"
+    return txt
 
 
 def auto_intensity(h, s, lo, hi):
@@ -479,6 +505,17 @@ class ImageView(QtWidgets.QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(400, 300)
         self.hint = "Drop a displacement map (or a folder of UDIMs) here, or use Open…"
+        self.overlay = None
+
+    def place_overlay(self):
+        if self.overlay is not None:
+            self.overlay.adjustSize()
+            self.overlay.move(self.width() - self.overlay.width() - 14, 14)
+            self.overlay.raise_()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.place_overlay()
 
     def set_image(self, qimg, rects=None, labels=None, refit=False):
         old = self.img
@@ -574,6 +611,26 @@ class ImageView(QtWidgets.QWidget):
 
 
 # --------------------------------------------------------------- main window
+class PanelWheelFilter(QtCore.QObject):
+    """Mouse wheel over a combo box, slider or number field scrolls the side panel instead of changing the value."""
+    def __init__(self, scroll):
+        super().__init__(scroll)
+        self.scroll = scroll
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Wheel:
+            sb = self.scroll.verticalScrollBar()
+            sb.setValue(sb.value() - ev.angleDelta().y() // 2)
+            return True
+        return False
+
+
+class NoWheelFilter(QtCore.QObject):
+    """Ignore the mouse wheel on toolbar combo boxes."""
+    def eventFilter(self, obj, ev):
+        return ev.type() == QtCore.QEvent.Wheel
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -687,31 +744,97 @@ class MainWindow(QtWidgets.QMainWindow):
         pl.addWidget(g)
 
         # --- view
-        g, gl = make_section("View", form=True)
-        mode_row = QtWidgets.QHBoxLayout()
+        # --- viewport toolbar (built here, placed above the image view)
+        self.toolbar = QtWidgets.QWidget()
+        self.toolbar.setObjectName("ViewBar")
+        tb = QtWidgets.QHBoxLayout(self.toolbar)
+        tb.setContentsMargins(12, 8, 12, 8)
+        tb.setSpacing(4)
         self.b_grid = QtWidgets.QPushButton("UDIM grid")
         self.b_single = QtWidgets.QPushButton("Single tile")
-        for b in (self.b_grid, self.b_single):
-            b.setCheckable(True)
-            b.setObjectName("Toggle")
-            mode_row.addWidget(b)
         self.mode_group = QtWidgets.QButtonGroup(self)
         self.mode_group.setExclusive(True)
-        self.mode_group.addButton(self.b_grid)
-        self.mode_group.addButton(self.b_single)
+        for b in (self.b_grid, self.b_single):
+            b.setCheckable(True)
+            b.setObjectName("Seg")
+            self.mode_group.addButton(b)
+            tb.addWidget(b)
         self.b_grid.setChecked(True)
-        gl.addRow("Mode", mode_row)
+        tb.addSpacing(6)
+        self.b_prev = QtWidgets.QPushButton("◀")
+        self.b_next = QtWidgets.QPushButton("▶")
+        for b, tip in ((self.b_prev, "Previous tile (A)"), (self.b_next, "Next tile (D)")):
+            b.setObjectName("Nav")
+            b.setToolTip(tip)
         self.cb_tile = QtWidgets.QComboBox()
-        gl.addRow("Tile", self.cb_tile)
+        self.cb_tile.setMinimumContentsLength(5)
+        self.cb_tile.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_tile.setToolTip("Tile (A / D to step)")
+        tb.addWidget(self.b_prev)
+        tb.addWidget(self.cb_tile)
+        tb.addWidget(self.b_next)
+        tb.addSpacing(6)
+        sep = QtWidgets.QFrame()
+        sep.setObjectName("ViewSep")
+        sep.setFixedSize(1, 22)
+        tb.addWidget(sep)
+        tb.addSpacing(6)
+        # channel: segmented buttons driving a hidden combo (the rest of the code reads cb_chan)
         self.cb_chan = QtWidgets.QComboBox()
         self.cb_chan.addItems(["Cavity", "Convexity", "Curvature", "Packed RGB", "Source"])
-        gl.addRow("Channel", self.cb_chan)
+        self.cb_chan.setVisible(False)
+        tb.addWidget(self.cb_chan)
+        self.chan_group = QtWidgets.QButtonGroup(self)
+        self.chan_group.setExclusive(True)
+        self.chan_btns = []
+        for k in range(self.cb_chan.count()):
+            b = QtWidgets.QPushButton(self.cb_chan.itemText(k))
+            b.setCheckable(True)
+            b.setObjectName("Seg")
+            self.chan_group.addButton(b, k)
+            self.chan_btns.append(b)
+            tb.addWidget(b)
+        self.chan_btns[0].setChecked(True)
+        self.chan_group.idClicked.connect(self.cb_chan.setCurrentIndex)
+        self.cb_chan.currentIndexChanged.connect(lambda k: self.chan_btns[k].setChecked(True))
+        # isolate a single channel of the packed RGB
+        self.iso_box = QtWidgets.QFrame(self.view)
+        self.iso_box.setObjectName("IsoPanel")
+        ib = QtWidgets.QVBoxLayout(self.iso_box)
+        ib.setContentsMargins(6, 6, 6, 6)
+        ib.setSpacing(5)
+        self.iso_group = QtWidgets.QButtonGroup(self)
+        self.iso_group.setExclusive(True)
+        self.iso_btns = []
+        for k, (txt, col) in enumerate((("RGB", None), ("R", "#d86a5a"), ("G", "#7fb07a"), ("B", "#6f9fd8"))):
+            b = QtWidgets.QPushButton(txt)
+            b.setCheckable(True)
+            b.setObjectName("Iso")
+            if col:
+                b.setStyleSheet(f"QPushButton#Iso {{ color: {col}; font-weight: 700; }}")
+            b.setToolTip("Show all channels" if k == 0 else f"Show only the {txt} channel")
+            self.iso_group.addButton(b, k)
+            self.iso_btns.append(b)
+            ib.addWidget(b)
+        self.iso_btns[0].setChecked(True)
+        self.iso_group.idClicked.connect(lambda _k: self.request_preview())
+        self.view.overlay = self.iso_box
+        self.cb_chan.currentIndexChanged.connect(
+            lambda _k: (self.iso_box.setVisible(self.cb_chan.currentText() == "Packed RGB"), self.view.place_overlay()))
+        self.iso_box.setVisible(False)
+        self._bar_compact = False
+        self.toolbar.installEventFilter(self)
+        tb.addStretch(1)
+        lab_res = QtWidgets.QLabel("Preview")
+        lab_res.setObjectName("ViewLabel")
+        self.lab_res = lab_res
         self.cb_res = QtWidgets.QComboBox()
         self.cb_res.addItems(["1K", "2K", "Full"])
         self.cb_res.setCurrentIndex(1)
         self.cb_res.setToolTip("Single tile preview resolution. Full refines after you stop dragging.")
-        gl.addRow("Preview res", self.cb_res)
-        pl.addWidget(g)
+        lab_res.setVisible(False)
+        self.cb_res.setToolTip("Preview resolution of the single tile view. Full refines after you stop dragging.")
+        tb.addWidget(self.cb_res)
 
         # --- export
         g, gl = make_section("Export", form=True)
@@ -727,29 +850,61 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c_pack.setChecked(self.qs.value("exp_packed", False, type=bool))
         self.c_pack.setToolTip("One RGB file with a different map in each channel")
         gl.addRow("", self.c_pack)
-        pack_row = QtWidgets.QHBoxLayout()
-        pack_row.setSpacing(0)
-        self.cb_pack = []
+        pack_grid = QtWidgets.QGridLayout()
+        pack_grid.setHorizontalSpacing(8)
+        pack_grid.setVerticalSpacing(6)
+        pack_grid.setColumnStretch(2, 1)
+        self.cb_pack, self.slot_labels, self.slot_btns = [], [], []
+        self.slots = [None, None, None]
         defaults = ("cavity", "convexity", "curvature")
         for i, (ch, d) in enumerate(zip("RGB", defaults)):
             lab = QtWidgets.QLabel(ch)
             lab.setStyleSheet({"R": "color:#d86a5a;", "G": "color:#7fb07a;", "B": "color:#6f9fd8;"}[ch] + "font-weight:700;")
-            lab.setFixedWidth(16)
+            lab.setFixedWidth(14)
             cb = QtWidgets.QComboBox()
             cb.addItems([c.capitalize() for c in PACK_CHOICES])
             cb.setCurrentText(str(self.qs.value(f"pack_{ch}", d)).capitalize())
             cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            cb.setMinimumContentsLength(5)
-            if i:
-                pack_row.addSpacing(14)
-            pack_row.addWidget(lab)
-            pack_row.addSpacing(4)
-            pack_row.addWidget(cb, 1)
+            cb.setMinimumContentsLength(8)
+            info = QtWidgets.QLabel()
+            info.setObjectName("SlotInfo")
+            info.setAlignment(Qt.AlignCenter)
+
+            b_set = QtWidgets.QPushButton("Set")
+            b_set.setObjectName("Small")
+            b_set.setToolTip(f"Save the current settings into the {ch} channel")
+            b_clr = QtWidgets.QPushButton("✕")
+            b_clr.setObjectName("Small")
+            b_clr.setToolTip(f"{ch} channel follows the current settings again")
+            b_edit = QtWidgets.QPushButton("Edit")
+            b_edit.setObjectName("Small")
+            b_edit.setToolTip(f"Load the {ch} channel settings into the sliders")
+            b_edit.clicked.connect(lambda _=False, k=i: self.load_slot(k))
+            b_set.clicked.connect(lambda _=False, k=i: self.set_slot(k))
+            b_clr.clicked.connect(lambda _=False, k=i: self.clear_slot(k))
+            for b in (b_edit, b_clr):
+                sp = b.sizePolicy()
+                sp.setRetainSizeWhenHidden(True)
+                b.setSizePolicy(sp)
+            for col, wdg in enumerate((lab, cb, info, b_set, b_edit, b_clr)):
+                pack_grid.addWidget(wdg, i, col)
             self.cb_pack.append(cb)
-        gl.addRow("", pack_row)
-        self.c_pack.toggled.connect(lambda on: [cb.setEnabled(on) for cb in self.cb_pack])
-        for cb in self.cb_pack:
-            cb.setEnabled(self.c_pack.isChecked())
+            self.slot_labels.append(info)
+            self.slot_btns.append((b_set, b_edit, b_clr))
+            raw = self.qs.value(f"slot_{ch}", "")
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    known = {f.name for f in fields(Settings)}
+                    self.slots[i] = Settings(**{k: v for k, v in data.items() if k in known})
+                except Exception:
+                    self.slots[i] = None
+        self.pack_box = QtWidgets.QWidget()
+        self.pack_box.setLayout(pack_grid)
+        pack_grid.setContentsMargins(0, 2, 0, 4)
+        gl.addRow("", self.pack_box)
+        self.c_pack.toggled.connect(lambda on: self._update_slots())
+        self._update_slots()
         self.cb_fmt = QtWidgets.QComboBox()
         self.cb_fmt.addItems(list(EXPORT_FORMATS))
         self.cb_fmt.setCurrentText(self.qs.value("format", "TIFF 16-bit"))
@@ -806,22 +961,43 @@ class MainWindow(QtWidgets.QMainWindow):
         scroll.setWidget(panel)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(440)
+        scroll.setMinimumWidth(510)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         panel.setObjectName("Panel")
         scroll.setObjectName("PanelScroll")
         scroll.setMaximumWidth(600)
 
+        self._wheel_filter = PanelWheelFilter(scroll)
+        for wdg in panel.findChildren(QtWidgets.QWidget):
+            if isinstance(wdg, (QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox, QtWidgets.QSlider)):
+                wdg.installEventFilter(self._wheel_filter)
+                wdg.setFocusPolicy(Qt.StrongFocus)
+        self._bar_filter = NoWheelFilter(self)
+        for wdg in (self.cb_tile, self.cb_res, self.cb_chan):
+            wdg.installEventFilter(self._bar_filter)
         split = QtWidgets.QSplitter()
         split.setHandleWidth(1)
         split.addWidget(scroll)
-        split.addWidget(self.view)
+        view_box = QtWidgets.QWidget()
+        vb = QtWidgets.QVBoxLayout(view_box)
+        vb.setContentsMargins(0, 0, 0, 0)
+        vb.setSpacing(0)
+        vb.addWidget(self.toolbar)
+        vb.addWidget(self.view, 1)
+        split.addWidget(view_box)
         split.setStretchFactor(1, 1)
         split.setSizes([560, 1040])
         self.setCentralWidget(split)
         self.status = self.statusBar()
         self.status.setSizeGripEnabled(False)
         self.status.showMessage("Wheel = zoom · drag = pan · F = fit · double-click a UDIM to open it")
+
+        self.b_prev.clicked.connect(lambda: self.step_tile(-1))
+        self.b_next.clicked.connect(lambda: self.step_tile(1))
+        for key, d in (("A", -1), ("D", 1), ("Left", -1), ("Right", 1)):
+            sc_ = QtGui.QShortcut(QtGui.QKeySequence(key), self)
+            sc_.setContext(Qt.WindowShortcut)
+            sc_.activated.connect(lambda d=d: self.step_tile(d, only_single=True))
 
         # timers
         self._debounce = QtCore.QTimer(self, singleShot=True, interval=10)
@@ -1013,6 +1189,65 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.b_single.setChecked(True)
 
+    # ----- responsive viewport toolbar: channel buttons collapse into a menu when space is short
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "toolbar", None) and ev.type() == QtCore.QEvent.Resize:
+            if ev.size().width() != ev.oldSize().width():
+                self._fit_toolbar()
+        return super().eventFilter(obj, ev)
+
+    def _apply_bar_mode(self, compact):
+        for b in self.chan_btns:
+            b.setVisible(not compact)
+        self.cb_chan.setVisible(compact)
+        self.b_grid.setText("Grid" if compact else "UDIM grid")
+        self.b_single.setText("Tile" if compact else "Single tile")
+
+    def _measure_toolbar(self):
+        """Measure the toolbar width in both modes once (no repaint), cache it."""
+        self.toolbar.setUpdatesEnabled(False)
+        try:
+            self._apply_bar_mode(True)
+            compact_w = self.toolbar.layout().minimumSize().width()
+            self._apply_bar_mode(False)
+            full_w = self.toolbar.layout().minimumSize().width()
+            self.toolbar.setMinimumWidth(compact_w)
+            self._bar_need = full_w
+            self._apply_bar_mode(self._bar_compact)
+        finally:
+            self.toolbar.setUpdatesEnabled(True)
+
+    def _fit_toolbar(self):
+        if getattr(self, "_bar_need", None) is None:
+            self._measure_toolbar()
+        w = self.toolbar.width()
+        # hysteresis: avoid toggling back and forth around the threshold
+        compact = w < self._bar_need if not self._bar_compact else w < self._bar_need + 12
+        if compact != self._bar_compact:
+            self._bar_compact = compact
+            self.toolbar.setUpdatesEnabled(False)
+            self._apply_bar_mode(compact)
+            self.toolbar.setUpdatesEnabled(True)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not getattr(self, "_screen_hooked", False) and self.windowHandle() is not None:
+            self._screen_hooked = True
+            self.windowHandle().screenChanged.connect(lambda *_: (self._remeasure_toolbar()))
+
+    def _remeasure_toolbar(self):
+        self._bar_need = None
+        QtCore.QTimer.singleShot(0, self._fit_toolbar)
+
+    def step_tile(self, d, only_single=False):
+        if not self.tiles:
+            return
+        if only_single and not self.b_single.isChecked():
+            return
+        i = min(max(self.current_index() + d, 0), len(self.tiles) - 1)
+        if i != self.current_index() or not self.b_single.isChecked():
+            self.open_tile(i)
+
     def open_tile(self, i):
         self.cb_tile.blockSignals(True)
         self.cb_tile.setCurrentIndex(i)
@@ -1043,8 +1278,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if level == "fast":
             res = "2K" if res == "Full" else res
         job = dict(mode=mode, idx=self.current_index(), res=res, s=self.settings(),
-                   chan=self.cb_chan.currentText().lower(), pack=self.pack())
+                   chan=self.cb_chan.currentText().lower(), pack=self.pack(), slots=list(self.slots),
+                   iso=self.iso_group.checkedId())
         self.run(self._render, job, done=self._preview_done, error=self._preview_error)
+
+    @staticmethod
+    def _iso(arr, job):
+        if job["chan"] == "packed rgb" and job.get("iso", 0) > 0 and arr.ndim == 3:
+            return np.ascontiguousarray(arr[..., job["iso"] - 1])
+        return arr
 
     def _render(self, job, progress):
         t0 = time.perf_counter()
@@ -1057,7 +1299,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 h = downsize(t.mid, 1024)
             else:
                 h = t.mid
-            img = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"]))
+            img = to_u8(self._iso(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"], job["slots"]), job))
             rects, labels = [], []
             res_txt = f"{h.shape[1]}×{h.shape[0]}"
         else:
@@ -1068,11 +1310,11 @@ class MainWindow(QtWidgets.QMainWindow):
             gap = 6
             cols, rows = umax - umin + 1, vmax - vmin + 1
             shape = (rows * cell + (rows + 1) * gap, cols * cell + (cols + 1) * gap)
-            img = np.full(shape + ((3,) if chan == "packed rgb" else ()), 14, np.uint8)
+            img = np.full(shape + ((3,) if chan == "packed rgb" and job.get("iso", 0) == 0 else ()), 14, np.uint8)
             rects, labels = [], []
             for t in self.tiles:
                 h = t.grid
-                tile = to_u8(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"]))
+                tile = to_u8(self._iso(compute_channel(h, s, h.shape[1] / t.w, self.lo, self.hi, chan, job["pack"], job["slots"]), job))
                 x = gap + (t.pos[0] - umin) * (cell + gap)
                 y = gap + (vmax - t.pos[1]) * (cell + gap)
                 th, tw = tile.shape[:2]
@@ -1136,6 +1378,58 @@ class MainWindow(QtWidgets.QMainWindow):
     def pack(self):
         return tuple(cb.currentText().lower() for cb in self.cb_pack)
 
+    # ----- per-channel settings for packed RGB
+    def _update_slots(self):
+        self.pack_box.setVisible(self.c_pack.isChecked())
+        for i, (info, (b_set, b_edit, b_clr)) in enumerate(zip(self.slot_labels, self.slot_btns)):
+            st = self.slots[i]
+            b_edit.setVisible(st is not None)
+            b_clr.setVisible(st is not None)
+            if st is None:
+                info.setText("LIVE")
+                info.setProperty("custom", False)
+                info.setToolTip("Uses the current slider settings. Press Set to give this channel its own settings.")
+            else:
+                info.setText(settings_summary(st))
+                info.setProperty("custom", True)
+                info.setToolTip("\n".join(f"{k}: {v}" for k, v in asdict(st).items()))
+            info.setStyleSheet("")
+            info.style().unpolish(info)
+            info.style().polish(info)
+            self.qs.setValue(f"slot_{'RGB'[i]}", json.dumps(asdict(st)) if st else "")
+
+    def set_slot(self, i):
+        self.slots[i] = self.settings()
+        self._update_slots()
+        self.status.showMessage(f"{'RGB'[i]} channel: settings saved")
+        if self.cb_chan.currentText() == "Packed RGB":
+            self.request_preview()
+
+    def clear_slot(self, i):
+        self.slots[i] = None
+        self._update_slots()
+        if self.cb_chan.currentText() == "Packed RGB":
+            self.request_preview()
+
+    def load_slot(self, i):
+        st = self.slots[i]
+        if st is None:
+            return
+        for wdg, v in ((self.s_fine_r, st.fine_radius), (self.s_fine_w, st.fine_weight),
+                       (self.s_broad_r, st.broad_radius), (self.s_broad_w, st.broad_weight),
+                       (self.s_int, st.intensity), (self.s_thr, st.threshold), (self.s_gamma, st.gamma)):
+            wdg.setValue(v, emit=False)
+        for c, v in ((self.c_inv_h, st.invert_height), (self.c_inv_cav, st.invert_cavity),
+                     (self.c_inv_conv, st.invert_convexity)):
+            c.blockSignals(True)
+            c.setChecked(v)
+            c.blockSignals(False)
+        name = self.cb_pack[i].currentText()
+        if name.lower() in MAP_NAMES:
+            self.cb_chan.setCurrentText(name)
+        self.status.showMessage(f"{'RGB'[i]} channel settings loaded: adjust, then press Set again")
+        self.request_preview()
+
     def export_maps(self):
         maps = [m for m, c in self.c_exp.items() if c.isChecked()]
         if self.c_pack.isChecked():
@@ -1179,6 +1473,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.qs.setValue(f"exp_{m}", c.isChecked())
         self.qs.setValue("exp_packed", self.c_pack.isChecked())
         pack = self.pack()
+        slots = list(self.slots)
         for ch, v in zip("RGB", pack):
             self.qs.setValue(f"pack_{ch}", v)
 
@@ -1206,12 +1501,14 @@ class MainWindow(QtWidgets.QMainWindow):
             for i, t in enumerate(tiles):
                 progress(i, len(tiles), f"Exporting {t.label}")
                 try:
-                    d = raw_detail(read_height(t.path), s, 1.0)
-                    d *= s.intensity / R
-                    need = set(m for m in maps if m != "packed") | (set(pack) if "packed" in maps else set())
-                    out = maps_from_detail(d, s, need)
+                    h = read_height(t.path)
+                    out = {}
+                    single = [m for m in maps if m != "packed"]
+                    if single:
+                        d = raw_detail(h, s, 1.0) * (s.intensity / R)
+                        out = maps_from_detail(d, s, single)
                     if "packed" in maps:
-                        out["packed"] = pack_rgb(out, pack, d.shape)
+                        out["packed"] = packed_from_height(h, s, 1.0, lo, hi, pack, slots)
                     for m in maps:
                         name = build_output_name(tpl, names[id(t)], m, t.udim, ext)
                         write_map(os.path.join(outdir, name), out[m], kind)
@@ -1354,6 +1651,21 @@ def apply_theme(app):
     QWidget#Section QLabel#SectionTitle {{ color: {T['accent']}; }}
     QWidget#Section QLabel#Info {{ color: {T['text']}; }}
     QWidget#Section QLabel#Hint {{ color: {T['muted']}; font-size: 11px; }}
+    QWidget#Section QLabel#SlotInfo {{ font-size: 11px; font-weight: 700; letter-spacing: 1px;
+        color: {T['text']}; background: {T['field']}; border: 1px solid {T['border_hi']};
+        border-radius: 10px; padding: 3px 9px; }}
+    QWidget#Section QLabel#SlotInfo[custom="true"] {{ color: {T['text']}; font-weight: 400; letter-spacing: 0px;
+        background: {T['accent_fill']}; border-color: {T['accent']}; }}
+    QWidget#ViewBar {{ background: {T['bg']}; border-bottom: 1px solid {T['border']}; }}
+    QFrame#ViewSep {{ background: {T['border_hi']}; }}
+    QLabel#ViewLabel {{ color: {T['muted']}; padding-right: 4px; }}
+    QPushButton#Seg {{ border-radius: 14px; padding: 5px 10px; min-height: 16px; border-color: {T['border']}; }}
+    QPushButton#Seg:checked {{ background: {T['accent_fill']}; border-color: {T['accent']}; }}
+    QFrame#IsoPanel {{ background: rgba(21, 21, 19, 225); border: 1px solid {T['border_hi']}; border-radius: 12px; }}
+    QPushButton#Iso {{ border-radius: 11px; padding: 4px 0px; min-height: 14px; min-width: 46px; border-color: {T['border']};
+        background: {T['field']}; }}
+    QPushButton#Iso:checked {{ background: {T['accent_fill']}; border-color: {T['accent']}; }}
+    QPushButton#Nav {{ border-radius: 14px; padding: 4px 9px; min-height: 16px; min-width: 12px; border-color: {T['border']}; }}
     QWidget#Section QLabel#ExportSummary {{ color: {T['text']}; font-size: 14px; padding: 8px 10px;
         background: {T['field']}; border: 1px solid {T['border']}; border-radius: 6px; }}
 
@@ -1361,6 +1673,7 @@ def apply_theme(app):
         border-radius: 17px; padding: 7px 18px; min-height: 20px; }}
     QPushButton:hover {{ border-color: {T['text']}; }}
     QPushButton:pressed {{ background: {T['field']}; }}
+    QPushButton:disabled {{ color: {T['border_hi']}; border-color: {T['border']}; }}
     QPushButton#Small {{ padding: 4px 12px; border-radius: 14px; min-height: 18px; }}
     QPushButton#Toggle {{ padding: 6px 14px; }}
     QPushButton#Toggle:checked {{ background: {T['accent_fill']}; border-color: {T['accent']}; }}
